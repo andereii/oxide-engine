@@ -16,6 +16,7 @@ pub const SCRIPT_API_CATALOG: &[ScriptApiDoc] = &[
     ScriptApiDoc { name: "log", signature: "log(msg) / warn(msg) / err(msg)", category: "debug", summary: "Log runtime message" },
     ScriptApiDoc { name: "song", signature: "song() / song_len() / diff() / stage()", category: "song", summary: "Song metadata and length in ms" },
     ScriptApiDoc { name: "bpm", signature: "bpm() / time() / step() / beat() / beat_f()", category: "song", summary: "Conductor timing queries" },
+    ScriptApiDoc { name: "scroll_sv", signature: "scroll_vel([side]) / set_scroll_vel(v[, side]) / add_scroll_vel(ms, v[, opts]) / tween_scroll_vel(v, s[, ease, side]) / set_scroll_velocities(list[, side]) / scroll_teleport(d[, ms, side]) / scroll_pos([ms, side]) / clear_scroll_vel([side])", category: "notes", summary: "osu!mania / Quaver / V-Slice variable scroll velocity timeline & teleports" },
     ScriptApiDoc { name: "emit", signature: "emit(name) / emit(name, val)", category: "events", summary: "Dispatch HookKind::Custom(name) across scripts" },
     ScriptApiDoc { name: "hp", signature: "hp() / set_hp(v) / add_hp(d)", category: "gameplay", summary: "Health control" },
     ScriptApiDoc { name: "score", signature: "score() / set_score(v) / add_score(d)", category: "gameplay", summary: "Score control" },
@@ -38,6 +39,7 @@ pub const SCRIPT_API_CATALOG: &[ScriptApiDoc] = &[
     ScriptApiDoc { name: "input", signature: "key_down(k) / key_hit(k) / ctrl_down(c) / ctrl_hit(c) / screen_size() / screenshot([name])", category: "input", summary: "Keyboard, control, window and capture API" },
     ScriptApiDoc { name: "vfs", signature: "file_exists(p) / dir_exists(p) / ls(p) / read_file(p) / read_merged(p) / from_json(s) / to_json(v)", category: "vfs", summary: "Mod-sandboxed VFS and JSON utilities" },
     ScriptApiDoc { name: "store", signature: "save_get(k) / save_set(k, v) / save_del(k) / save_keys() / save_flush() / global_set(k, v)", category: "store", summary: "Persistent mod-scoped key-value store" },
+    ScriptApiDoc { name: "preferences", signature: "pref(k) / pref_saved(k) / pref_override(k, v) / pref_set(k, v[, save]) / pref_clear_override(k) / mod_pref_register(k, def) / mod_pref(k) / mod_pref_set(k, v[, save])", category: "preferences", summary: "V-Slice user preferences, session overrides, and mod custom settings" },
     ScriptApiDoc { name: "math", signature: "lerp(a, b, t) / clamp(v, lo, hi) / remap(...) / sin_beat(m, a) / cos_beat(m, a) / rand()", category: "math", summary: "Interpolation, beat math and RNG" },
     ScriptApiDoc { name: "shader", signature: "shader(t, path) / shader_val(t, k, v) / shader_vec(...) / blend(t, m) / clear_shader(t)", category: "shader", summary: "Custom WGSL shaders, blend modes and presets" },
 ];

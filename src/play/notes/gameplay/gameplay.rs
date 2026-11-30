@@ -1,14 +1,16 @@
 use bevy::prelude::KeyCode;
 
 use crate::scripting::{HookKind, ScriptEvent};
-use crate::utils::constants::{COMBO_POPUP_THRESHOLD, HEALTH_MISS_BONUS, KEY_COUNT};
+use crate::utils::constants::{
+    COMBO_POPUP_THRESHOLD, HEALTH_MISS_BONUS, HIT_WINDOW_MS, KEY_COUNT, LAZER_MEH_WINDOW_MS,
+};
 
-use crate::play::hud::judgement::{Judgement, judge_note, score_note};
+use crate::play::hud::judgement::{Judgement, judge_lazer_note, judge_note, score_note};
 use crate::play::notes::data::{
     ActiveHold, NoteDirection, NoteSprite, ScrollVelocityTimeline, SongNoteData,
-    process_note_window,
+    process_note_window_with,
 };
-use crate::play::notes::strum::CharNoteSignal;
+use crate::play::notes::strum::{CharNoteSignal, HoldCoverCmd};
 use crate::play::hud::popups::PopupEvent;
 use crate::play::scene::PlayState;
 use crate::play::types::PreciseInputEvent;
@@ -50,6 +52,8 @@ impl PlayState {
         if is_player {
             if sprite.data.scoreable {
                 self.tallies.total_notes += 1;
+                let extra = if sprite.is_hold_note() { 2 } else { 1 };
+                self.lazer_score.add_total_judgements(extra);
             }
             self.player_strumline.notes.push(sprite);
             self.player_strumline
@@ -84,15 +88,18 @@ impl PlayState {
 
     pub fn rebuild_scroll_velocities(&mut self) {
         self.player_strumline.scroll_velocity =
-            ScrollVelocityTimeline::from_events(&self.song_events, "player", &self.conductor);
+            ScrollVelocityTimeline::from_events(&self.song_events, "player", &self.conductor)
+                .map(std::sync::Arc::new);
         self.opponent_strumline.scroll_velocity =
-            ScrollVelocityTimeline::from_events(&self.song_events, "opponent", &self.conductor);
+            ScrollVelocityTimeline::from_events(&self.song_events, "opponent", &self.conductor)
+                .map(std::sync::Arc::new);
     }
 
     pub fn regen_note_data(&mut self, start_time_ms: f64) {
         self.player_strumline.clean();
         self.opponent_strumline.clean();
         self.tallies.total_notes = 0;
+        let mut total_lazer_judgements = 0_u32;
 
         for note in &self.chart.player_notes {
             if note.time_ms >= start_time_ms
@@ -105,10 +112,12 @@ impl PlayState {
                 }
                 if sprite.data.scoreable {
                     self.tallies.total_notes += 1;
+                    total_lazer_judgements += if sprite.is_hold_note() { 2 } else { 1 };
                 }
                 self.player_strumline.notes.push(sprite);
             }
         }
+        self.lazer_score.reset(total_lazer_judgements);
         for note in &self.chart.opponent_notes {
             if note.time_ms >= start_time_ms
                 && let Some(sprite) = NoteSprite::from_data(note.clone())
@@ -127,7 +136,13 @@ impl PlayState {
 
     pub fn handle_skipped_notes(&mut self) {
         let pos_ms = self.conductor.song_position_ms;
-        self.player_strumline.handle_skipped_notes(pos_ms);
+        let player_window = if self.lazer_scoring {
+            LAZER_MEH_WINDOW_MS
+        } else {
+            HIT_WINDOW_MS
+        };
+        self.player_strumline
+            .handle_skipped_notes_with(pos_ms, player_window);
         self.opponent_strumline.handle_skipped_notes(pos_ms);
     }
 
@@ -209,13 +224,28 @@ impl PlayState {
                     self.good_note_hit(idx, input);
                 }
                 None => {
-                    if !self.player_strumline.may_ghost_tap() {
-                        self.ghost_note_miss(input.direction, has_any_may_hit);
-                        self.player_strumline.pending_char_events.push(CharNoteSignal::GhostMiss {
-                            direction: input.direction,
-                        });
+                    if self.lazer_scoring
+                        && let Some(ref mut hold) =
+                            self.player_strumline.active_holds[input.direction.index()]
+                    {
+                        let hold_note_idx = hold.note_idx;
+                        hold.dropped = false;
+                        if let Some(note) = self.player_strumline.notes.get_mut(hold_note_idx) {
+                            note.hold_dropped = false;
+                        }
+                        self.player_strumline.hold_confirm(input.direction);
+                        self.player_strumline
+                            .pending_hold_covers
+                            .push(HoldCoverCmd::Start(input.direction));
+                    } else {
+                        if !self.player_strumline.may_ghost_tap() {
+                            self.ghost_note_miss(input.direction, has_any_may_hit);
+                            self.player_strumline.pending_char_events.push(CharNoteSignal::GhostMiss {
+                                direction: input.direction,
+                            });
+                        }
+                        self.player_strumline.play_press(input.direction);
                     }
-                    self.player_strumline.play_press(input.direction);
                 }
             }
         }
@@ -231,6 +261,9 @@ impl PlayState {
             self.player_strumline.release_key(input.direction, input.key_code);
             if !self.player_strumline.is_key_held(input.direction) {
                 self.player_strumline.play_static(input.direction);
+                if self.lazer_scoring {
+                    self.try_judge_lazer_tail_release(input);
+                }
             }
         }
     }
@@ -245,11 +278,16 @@ impl PlayState {
             .next_note_index
             .min(self.player_strumline.notes.len());
         let is_controlled = !self.is_bot_play_mode;
+        let hit_window = if self.lazer_scoring {
+            LAZER_MEH_WINDOW_MS
+        } else {
+            HIT_WINDOW_MS
+        };
 
         for idx in start..end {
             let res = {
                 let note = &mut self.player_strumline.notes[idx];
-                process_note_window(note, pos_ms, is_controlled)
+                process_note_window_with(note, pos_ms, is_controlled, hit_window)
             };
 
             if res.botplay_hit {
@@ -314,6 +352,8 @@ impl PlayState {
                         handled_miss: false,
                         scoreable,
                         hit_base: true,
+                        body_judged: false,
+                        body_broken: false,
                     });
                 }
                 continue;
@@ -347,9 +387,35 @@ impl PlayState {
                 let prev_max_combo = self.tallies.max_combo;
                 let prev_health = self.health;
                 let prev_score = self.song_score;
-                self.on_note_miss(HEALTH_MISS_BONUS);
-                if sustain_len > 0.0 {
-                    self.apply_missed_hold_head_penalty(sustain_len);
+                if self.lazer_scoring {
+                    self.apply_lazer_miss(HEALTH_MISS_BONUS);
+                    if sustain_len > 0.0 && self.player_strumline.active_holds[miss_dir.index()].is_none() {
+                        let end_ms = miss_time + sustain_len;
+                        let rem = (end_ms - pos_ms).clamp(0.0, sustain_len);
+                        let held_now = self.player_strumline.is_key_held(miss_dir);
+                        self.player_strumline.notes[idx].hold_remaining_ms = rem;
+                        self.player_strumline.notes[idx].hold_dropped = !held_now;
+                        self.player_strumline.active_holds[miss_dir.index()] = Some(ActiveHold {
+                            note_idx: idx,
+                            note_id: miss_id,
+                            lane: miss_dir,
+                            strum_time_ms: miss_time,
+                            full_length_ms: sustain_len,
+                            end_ms,
+                            remaining_ms: rem,
+                            dropped: !held_now,
+                            handled_miss: false,
+                            scoreable: true,
+                            hit_base: false,
+                            body_judged: false,
+                            body_broken: false,
+                        });
+                    }
+                } else {
+                    self.on_note_miss(HEALTH_MISS_BONUS);
+                    if sustain_len > 0.0 {
+                        self.apply_missed_hold_head_penalty(sustain_len);
+                    }
                 }
                 let health_delta = self.health - prev_health;
                 let score_delta = self.song_score - prev_score;
@@ -380,9 +446,26 @@ impl PlayState {
 
     pub fn good_note_hit(&mut self, note_idx: usize, input: PreciseInputEvent) {
         let note = &self.player_strumline.notes[note_idx];
-        let note_diff = (input.song_position_ms - note.data.time_ms - input.latency_ms).trunc();
-        let score = f64::from(score_note(note_diff));
-        let judgement = judge_note(note_diff);
+        let raw_diff = input.song_position_ms - note.data.time_ms - input.latency_ms;
+        let note_diff = if self.lazer_scoring {
+            raw_diff
+        } else {
+            raw_diff.trunc()
+        };
+        let lazer_judgement = if self.lazer_scoring {
+            Some(judge_lazer_note(note_diff))
+        } else {
+            None
+        };
+        let judgement = match lazer_judgement {
+            Some(lj) => lj.to_popup_judgement(),
+            None => judge_note(note_diff),
+        };
+        let vslice_score = if self.lazer_scoring {
+            0.0
+        } else {
+            f64::from(score_note(note_diff))
+        };
 
         let is_hold = note.is_hold_note();
         let strum_time_ms = note.data.time_ms;
@@ -393,11 +476,35 @@ impl PlayState {
         let scoreable = note.data.scoreable;
         let note_kind = note.data.kind.clone();
         let rem = (hold_end_ms - self.conductor.song_position_ms).clamp(0.0, full_length_ms);
-        let is_combo_break = judgement.is_combo_break();
+        let is_combo_break = lazer_judgement
+            .map(|lj| lj.is_combo_break())
+            .unwrap_or_else(|| judgement.is_combo_break());
         let prev_combo = self.tallies.combo;
         let prev_max_combo = self.tallies.max_combo;
         let prev_health = self.health;
-        let does_notesplash = matches!(judgement, Judgement::Sick) && self.player_strumline.show_notesplash;
+        let does_notesplash = if let Some(lj) = lazer_judgement {
+            lj.spawns_splash() && self.player_strumline.show_notesplash
+        } else {
+            matches!(judgement, Judgement::Sick) && self.player_strumline.show_notesplash
+        };
+
+        if self.lazer_scoring
+            && is_hold
+            && let Some(prev_hold) = self.player_strumline.active_holds[lane.index()].take()
+            && prev_hold.note_idx != note_idx
+        {
+            if let Some(prev_note) = self.player_strumline.notes.get_mut(prev_hold.note_idx) {
+                prev_note.hold_remaining_ms = 0.0;
+                prev_note.hold_killed = true;
+            }
+            if prev_hold.scoreable {
+                self.apply_lazer_tail_result(
+                    &prev_hold,
+                    crate::play::hud::judgement::LazerJudgement::Miss,
+                    self.conductor.song_position_ms - prev_hold.end_ms,
+                );
+            }
+        }
 
         self.player_strumline.hit_note(note_idx, !is_combo_break);
         if does_notesplash {
@@ -417,13 +524,20 @@ impl PlayState {
                 handled_miss: false,
                 scoreable,
                 hit_base: true,
+                body_judged: false,
+                body_broken: false,
             });
         }
 
         self.player_vocals_volume = 1.0;
+        let mut applied_score = vslice_score;
         if scoreable {
             self.tallies.total_notes_hit += 1;
-            self.apply_score(score, judgement, judgement.health_change(), is_combo_break);
+            if let Some(lj) = lazer_judgement {
+                applied_score = self.record_lazer_tally(lj, lj.health_change());
+            } else {
+                self.apply_score(vslice_score, judgement, judgement.health_change(), is_combo_break);
+            }
             if !matches!(judgement, Judgement::Miss) && self.popups_visible {
                 let combo = (self.tallies.combo >= COMBO_POPUP_THRESHOLD).then_some(self.tallies.combo);
                 self.pending_popups.push(PopupEvent { judgement: Some(judgement), combo });
@@ -436,27 +550,28 @@ impl PlayState {
             good_judgement: scoreable.then_some(!is_combo_break),
             combo: if is_combo_break { prev_combo } else { self.tallies.combo },
         });
-        self.pending_hooks.push((
-            HookKind::NoteHit,
-            ScriptEvent::new(HookKind::NoteHit)
-                .with_field("id", note_id as i64)
-                .with_field("note_idx", note_idx as i64)
-                .with_field("dir", lane.index() as i64)
-                .with_field("time", strum_time_ms)
-                .with_field("length", full_length_ms)
-                .with_field("kind", note_kind.unwrap_or_default())
-                .with_field("judgement", judgement.as_str())
-                .with_field("score", if scoreable { score } else { 0.0 })
-                .with_field("health_change", health_delta)
-                .with_field("combo", self.tallies.combo as i64)
-                .with_field("combo_before", prev_combo as i64)
-                .with_field("max_combo_before", prev_max_combo as i64)
-                .with_field("is_hold", is_hold)
-                .with_field("is_player", true)
-                .with_field("diff_ms", note_diff)
-                .with_field("scoreable", scoreable)
-                .with_field("does_notesplash", does_notesplash)
-                .with_field("play_anim", true),
-        ));
+        let mut hook_event = ScriptEvent::new(HookKind::NoteHit)
+            .with_field("id", note_id as i64)
+            .with_field("note_idx", note_idx as i64)
+            .with_field("dir", lane.index() as i64)
+            .with_field("time", strum_time_ms)
+            .with_field("length", full_length_ms)
+            .with_field("kind", note_kind.unwrap_or_default())
+            .with_field("judgement", judgement.as_str())
+            .with_field("score", if scoreable { applied_score } else { 0.0 })
+            .with_field("health_change", health_delta)
+            .with_field("combo", self.tallies.combo as i64)
+            .with_field("combo_before", prev_combo as i64)
+            .with_field("max_combo_before", prev_max_combo as i64)
+            .with_field("is_hold", is_hold)
+            .with_field("is_player", true)
+            .with_field("diff_ms", note_diff)
+            .with_field("scoreable", scoreable)
+            .with_field("does_notesplash", does_notesplash)
+            .with_field("play_anim", true);
+        if let Some(lj) = lazer_judgement {
+            hook_event = hook_event.with_field("lazer_judgement", lj.as_str());
+        }
+        self.pending_hooks.push((HookKind::NoteHit, hook_event));
     }
 }

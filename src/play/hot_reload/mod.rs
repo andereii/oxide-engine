@@ -105,6 +105,18 @@ impl HotReloadState {
         }
         latest_evt
     }
+
+    pub(crate) fn clear(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        self.initialized = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.plan = WatchPlan::default();
+        if let Ok(mut guard) = self.watcher.lock() {
+            *guard = None;
+        }
+    }
 }
 
 pub(crate) fn hot_reload_assets_system(

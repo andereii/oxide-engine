@@ -304,9 +304,9 @@ pub(super) struct MasterVolumeCache {
 
 pub(super) fn sync_master_volume(
     time: Res<Time>,
-    state: Res<SoundTrayState>,
+    mut state: ResMut<SoundTrayState>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut sinks: Query<(Entity, &mut AudioSink)>,
+    mut sinks: Query<(Entity, &mut AudioSink), Without<super::components::SelfManagedVolume>>,
     mut cache: Local<MasterVolumeCache>,
 ) {
     let is_focused = windows.iter().next().map(|w| w.focused).unwrap_or(true);
@@ -320,6 +320,9 @@ pub(super) fn sync_master_volume(
         } else {
             (*focus_cur + step).min(focus_target)
         };
+    }
+    if (state.focus_multiplier - *focus_cur).abs() > 1e-4 {
+        state.focus_multiplier = *focus_cur;
     }
 
     let master = state.effective_volume() * *focus_cur;

@@ -162,14 +162,14 @@ pub fn append_stage_sidecar_scripts(
         if already_loaded {
             continue;
         }
-        let rel_path = candidate
-            .strip_prefix(&mods.assets_dir)
-            .unwrap_or(&candidate)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let (mod_id, rel_path) = mods.mod_id_and_rel_for_path(&candidate);
+        if let Err(reason) = mods.mod_allows_script_extension(&mod_id, ext) {
+            warn!("Skipping stage sidecar script {}: {reason}", candidate.display());
+            continue;
+        }
         discovered.push(DiscoveredScript {
             id: format!("stage:{stage_id}:{stem}.{ext}"),
-            mod_id: "assets".to_string(),
+            mod_id,
             name: stem.to_string(),
             extension: ext.to_ascii_lowercase(),
             rel_path,
@@ -256,7 +256,11 @@ fn resolve_prop_visual(
                         })
                         .unwrap_or([0.0, 0.0]);
                     return Some(StagePropKind::AnimatedAtlas {
-                        texture: asset_server.load(mods.to_asset_server_path(&img_path)),
+                        texture: crate::play::characters::asset_cache::load_gpu_only_texture(
+                            asset_server,
+                            mods.to_asset_server_path(&img_path),
+                            prop.is_pixel,
+                        ),
                         layout: layouts.add(layout),
                         controller,
                         frame_size,
@@ -278,7 +282,11 @@ fn resolve_prop_visual(
                 }
                 let size = read_image_dimensions(&img_path).unwrap_or([0.0, 0.0]);
                 return Some(StagePropKind::StaticImage {
-                    texture: asset_server.load(mods.to_asset_server_path(&img_path)),
+                    texture: crate::play::characters::asset_cache::load_gpu_only_texture(
+                        asset_server,
+                        mods.to_asset_server_path(&img_path),
+                        prop.is_pixel,
+                    ),
                     size,
                 });
             }
@@ -288,7 +296,11 @@ fn resolve_prop_visual(
             let img_path = resolve_stage_image_in(mods, stage_id, file)?;
             let size = read_image_dimensions(&img_path).unwrap_or([0.0, 0.0]);
             Some(StagePropKind::StaticImage {
-                texture: asset_server.load(mods.to_asset_server_path(&img_path)),
+                texture: crate::play::characters::asset_cache::load_gpu_only_texture(
+                    asset_server,
+                    mods.to_asset_server_path(&img_path),
+                    prop.is_pixel,
+                ),
                 size,
             })
         }

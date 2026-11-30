@@ -6,7 +6,7 @@ use bevy::prelude::*;
 
 use crate::input::Controls;
 
-pub use components::SoundTrayOverlayCamera;
+pub use components::{SelfManagedVolume, SoundTrayOverlayCamera};
 use components::{BAR_COUNT, TRAY_HIDDEN_Y_FLX, TRAY_HIDE_DELAY_S, TRAY_SHOWN_Y_FLX};
 use persistence::{load_sound_preferences, snap_volume};
 
@@ -14,6 +14,7 @@ use persistence::{load_sound_preferences, snap_volume};
 pub struct SoundTrayState {
     pub volume: f32,
     pub muted: bool,
+    pub focus_multiplier: f32,
     pub(super) visible: bool,
     pub(super) timer_s: f32,
     pub(super) current_y: f32,
@@ -28,6 +29,7 @@ impl Default for SoundTrayState {
         Self {
             volume: prefs.volume,
             muted: prefs.muted,
+            focus_multiplier: 1.0,
             visible: false,
             timer_s: 0.0,
             current_y: TRAY_HIDDEN_Y_FLX,
@@ -46,6 +48,11 @@ impl SoundTrayState {
         } else {
             self.volume.clamp(0.0, 1.0)
         }
+    }
+
+    #[inline]
+    pub fn effective_volume_with_focus(&self) -> f32 {
+        (self.effective_volume() * self.focus_multiplier).clamp(0.0, 1.0)
     }
 
     #[inline]

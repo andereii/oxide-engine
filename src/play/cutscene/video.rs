@@ -88,9 +88,15 @@ impl VideoCutsceneState {
     pub fn queue_cleanup(&mut self) {
         self.pending_cmds.push_back(VideoCutsceneCmd::Cleanup);
     }
+
+    /// Immediately terminates any running video decoder and despawns cutscene entities/handles.
+    pub fn cleanup_now(&mut self, commands: &mut Commands) {
+        self.pending_cmds.clear();
+        cleanup_video(commands, self);
+    }
 }
 
-fn find_ffmpeg() -> Option<String> {
+pub(crate) fn find_ffmpeg() -> Option<String> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -106,7 +112,7 @@ fn find_ffmpeg() -> Option<String> {
     Some("ffmpeg".to_string())
 }
 
-fn extract_embedded_subtitles_srt(ffmpeg_bin: &str, video_path: &Path) -> Option<String> {
+pub(crate) fn extract_embedded_subtitles_srt(ffmpeg_bin: &str, video_path: &Path) -> Option<String> {
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args([
         "-v",
@@ -230,7 +236,9 @@ fn cleanup_video(commands: &mut Commands, vid: &mut VideoCutsceneState) {
         }
     }
     vid.texture_handle = None;
+    vid.path.clear();
     vid.active = false;
+    vid.is_ending = false;
     vid.elapsed_s = 0.0;
     vid.frame_accum_s = 0.0;
     vid.can_skip = false;
@@ -280,7 +288,7 @@ pub fn tick_video_cutscene_system(
     );
     let master_vol = sound_tray
         .as_deref()
-        .map_or(1.0_f32, |st| st.effective_volume());
+        .map_or(1.0_f32, |st| st.effective_volume_with_focus());
 
     let cmds: Vec<VideoCutsceneCmd> = vid.pending_cmds.drain(..).collect();
     for cmd in cmds {
@@ -423,6 +431,7 @@ pub fn tick_video_cutscene_system(
                                 ..default()
                             },
                             VideoAudioPlayer,
+                            crate::ui::soundtray::SelfManagedVolume,
                         ))
                         .id();
                     vid.audio_entity = Some(audio_ent);
@@ -456,7 +465,10 @@ pub fn tick_video_cutscene_system(
             sink.pause();
         } else {
             sink.play();
-            sink.set_volume(Volume::Linear(master_vol));
+            let desired = master_vol.max(0.0);
+            if (sink.volume().to_linear() - desired).abs() > 1e-4 {
+                sink.set_volume(Volume::Linear(desired));
+            }
         }
     }
 
@@ -513,39 +525,5 @@ pub fn tick_video_cutscene_system(
 
     if vid.stream_ended {
         finish_video(&mut commands, &mut state, &mut playlist, &mut vid);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{extract_embedded_subtitles_srt, find_ffmpeg};
-    use crate::play::hud::subtitles::parse_srt;
-    use std::path::PathBuf;
-
-    #[test]
-    fn extracts_embedded_mkv_subtitles_for_week7_cutscenes() {
-        let Some(ffmpeg_bin) = find_ffmpeg() else {
-            return;
-        };
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/gameplay/songs");
-        for (rel, expected_first) in [
-            ("ugh/cutscene.mkv", "Well, well, well, whadda we got here?"),
-            ("guns/cutscene.mkv", "Heheh, pretty tight bars"),
-            ("stress/story/cutscene.mkv", "God effing damn it."),
-            (
-                "stress/pico/cutscene.mkv",
-                "Back for some tasty revenge, huh?",
-            ),
-        ] {
-            let path = root.join(rel);
-            if !path.is_file() {
-                continue;
-            }
-            let raw = extract_embedded_subtitles_srt(&ffmpeg_bin, &path)
-                .unwrap_or_else(|| panic!("expected embedded subtitles in {rel}"));
-            let cues = parse_srt(&raw);
-            assert!(!cues.is_empty(), "expected parsed cues for {rel}");
-            assert_eq!(cues[0].text, expected_first);
-        }
     }
 }

@@ -412,13 +412,25 @@ pub(super) fn apply_shader_script_command(
             let lower = target.trim().to_ascii_lowercase();
             if matches!(lower.as_str(), "all" | "reload" | "__reload__") {
                 runtime.attached = false;
-                runtime.rain_spec = None;
+                runtime.reset_for_stage("", "");
+                pending_mats.clear();
                 for (cam_entity, _) in cameras.iter() {
                     commands.entity(cam_entity).remove::<(
                         RainCameraEffect,
                         StageBlendPostUniform,
                         StageBlendPostImages,
                     )>();
+                }
+                for (prop_ent, _, _, _) in stage_props.iter() {
+                    commands.entity(prop_ent).remove::<StagePostOverlayProp>();
+                }
+                for (dprop_ent, _, _, _) in dynamic_props.iter() {
+                    commands.entity(dprop_ent).remove::<StagePostOverlayProp>();
+                }
+                for (ent, _) in managed.iter() {
+                    commands
+                        .entity(ent)
+                        .remove::<(SpriteMaterial<FunkinSpriteMaterial>, ManagedSpriteShader)>();
                 }
                 return;
             }
@@ -972,145 +984,4 @@ fn deterministic_shader_uuid(key: &str) -> bevy::asset::uuid::Uuid {
     bytes[..8].copy_from_slice(&h1.to_le_bytes());
     bytes[8..].copy_from_slice(&h2.to_le_bytes());
     bevy::asset::uuid::Uuid::from_bytes(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::super::defs::DropShadowParams;
-    use super::super::PendingShaderCommands;
-    use super::super::attach::attach_stage_and_character_shaders;
-    use super::super::update::update_stage_shaders;
-    use super::*;
-    use crate::animations::AtlasSettings;
-    use crate::play::scene::PlayState;
-    use crate::play::stage::StageInitialBlend;
-    use crate::play::stage::schema::StageCoordMode;
-    use crate::play::types::{PlayPhase, PlayStateParams};
-    use std::collections::HashMap;
-
-    #[test]
-    fn promoting_scaled_stage_composite_prop_uses_base_scale_and_clears_placeholder_shader() {
-        let mut app = App::new();
-        let mut state = PlayState::new(PlayStateParams::default());
-        state.phase = PlayPhase::Playing;
-        state.chart.stage_id = "scaled_composite_stage".to_string();
-
-        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-            .init_asset::<Image>()
-            .init_asset::<Shader>()
-            .init_asset::<FunkinSpriteMaterial>()
-            .insert_resource(state)
-            .insert_resource(ModRegistry::default())
-            .init_resource::<StageShaderRuntime>()
-            .init_resource::<PendingShaderCommands>()
-            .add_systems(
-                Update,
-                (
-                    attach_stage_and_character_shaders,
-                    ApplyDeferred,
-                    update_stage_shaders,
-                )
-                    .chain(),
-            );
-
-        let piece_ent = app.world_mut().spawn(Sprite::default()).id();
-        let prop_ent = app
-            .world_mut()
-            .spawn((
-                Sprite::default(),
-                StagePropVisual {
-                    name: "scaledProp".to_string(),
-                    base_position: [0.0, 0.0],
-                    base_scale: [2.0, 2.0],
-                    scroll_factor: [1.0, 1.0],
-                    base_flip: [false, false],
-                    base_angle_deg: 0.0,
-                    z_layer: 10.0,
-                    visible: true,
-                    coord_mode: StageCoordMode::Center,
-                    raw_size: [400.0, 500.0],
-                    velocity: [0.0, 0.0],
-                    acceleration: [0.0, 0.0],
-                    repeat: [false, false],
-                    custom_affine: None,
-                    overlay: false,
-                },
-                StageCompositeProp {
-                    atlas_dir: None,
-                    textures: Vec::new(),
-                    clips: HashMap::new(),
-                    bounds_min: [0.0, 0.0],
-                    bounds_size: [400.0, 500.0],
-                    atlas_settings: AtlasSettings::default(),
-                    stage_matrix: None,
-                    piece_entities: vec![piece_ent],
-                    composite_rt: None,
-                },
-                StageInitialBlend("add".to_string()),
-            ))
-            .id();
-
-        app.update();
-        assert!(app.world().entity(prop_ent).contains::<ManagedSpriteShader>());
-        assert!(
-            app.world()
-                .entity(piece_ent)
-                .contains::<SpriteMaterial<FunkinSpriteMaterial>>()
-        );
-
-        app.world_mut()
-            .resource_mut::<PendingShaderCommands>()
-            .0
-            .push(ShaderScriptCommand::SetDropShadow {
-                target: "scaledProp".to_string(),
-                color: DropShadowParams::default().color,
-                angle_deg: 90.0,
-                distance: 15.0,
-                strength: 1.0,
-                threshold: 0.1,
-                hue: 0.0,
-                saturation: 0.0,
-                brightness: 0.0,
-                contrast: 0.0,
-                use_alt_mask: false,
-                alt_mask_path: None,
-                mask_threshold: 0.5,
-            });
-        app.update();
-
-        let world = app.world();
-        let composite = world
-            .entity(prop_ent)
-            .get::<StageCompositeProp>()
-            .expect("composite prop exists");
-        let rt = composite
-            .composite_rt
-            .as_ref()
-            .expect("composite RT promoted");
-        let images = world.resource::<Assets<Image>>();
-        let rt_img = images.get(&rt.image).expect("RT image exists");
-        // [400, 500] * [2.0, 2.0] + 128 padding = [928, 1128] (vs [528, 628] unscaled)
-        assert_eq!(rt_img.width(), 928);
-        assert_eq!(rt_img.height(), 1128);
-
-        assert!(!world.entity(prop_ent).contains::<ManagedSpriteShader>());
-        assert!(
-            !world
-                .entity(prop_ent)
-                .contains::<SpriteMaterial<FunkinSpriteMaterial>>()
-        );
-        assert!(
-            !world
-                .entity(piece_ent)
-                .contains::<SpriteMaterial<FunkinSpriteMaterial>>()
-        );
-        let quad_managed = world
-            .entity(rt.quad_entity)
-            .get::<ManagedSpriteShader>()
-            .expect("RT quad has ManagedSpriteShader");
-        let mats = world.resource::<Assets<FunkinSpriteMaterial>>();
-        let mat = mats.get(&quad_managed.handle).expect("RT quad material exists");
-        assert!(mat.premultiplied_input);
-        assert_ne!(mat.config.mode_flags & SHADER_MODE_DROP_SHADOW, 0);
-    }
 }

@@ -74,6 +74,21 @@ pub const PBOT1_GOOD_THRESHOLD: f64 = 90.0;
 pub const PBOT1_BAD_THRESHOLD: f64 = 135.0;
 pub const PBOT1_SHIT_THRESHOLD: f64 = 160.0;
 
+// osu!lazer Mania (OD 8.0) standardized scoring constants.
+pub const LAZER_OD: f64 = 8.0;
+pub const LAZER_PERFECT_WINDOW_MS: f64 = 16.5;
+pub const LAZER_GREAT_WINDOW_MS: f64 = 64.0 - 3.0 * LAZER_OD;
+pub const LAZER_GOOD_WINDOW_MS: f64 = 97.0 - 3.0 * LAZER_OD;
+pub const LAZER_OK_WINDOW_MS: f64 = 127.0 - 3.0 * LAZER_OD;
+pub const LAZER_MEH_WINDOW_MS: f64 = 151.0 - 3.0 * LAZER_OD;
+pub const LAZER_TAIL_RELEASE_LENIENCE: f64 = 1.5;
+pub const LAZER_TAIL_MEH_WINDOW_MS: f64 = LAZER_MEH_WINDOW_MS * LAZER_TAIL_RELEASE_LENIENCE;
+pub const LAZER_COMBO_PORTION: f64 = 150_000.0;
+pub const LAZER_ACCURACY_PORTION: f64 = 850_000.0;
+pub const LAZER_MAX_SCORE_CAP: f64 = 1_000_000.0;
+pub const LAZER_MAX_JUDGE_WEIGHT: f64 = 305.0;
+pub const LAZER_COMBO_EXPONENT: f64 = 0.5;
+
 pub const NS_PER_MS: f64 = 1_000_000.0;
 pub const TURBO_DEFAULT_DELAY: f64 = 0.5;
 pub const TURBO_DEFAULT_INTERVAL: f64 = 0.05;

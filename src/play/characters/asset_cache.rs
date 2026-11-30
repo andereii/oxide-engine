@@ -16,6 +16,25 @@ pub(super) struct CharAssetCtx<'a> {
     pub mods: &'a ModRegistry,
     pub char_id: &'a str,
     pub asset_server: &'a AssetServer,
+    pub is_pixel: bool,
+}
+
+/// Loads a sprite texture with `RENDER_WORLD`-only usage so Bevy frees the CPU-side RGBA8 buffer
+/// immediately after uploading it to the GPU (saving hundreds of MB on large character/stage sheets).
+pub(crate) fn load_gpu_only_texture(
+    asset_server: &AssetServer,
+    path: String,
+    pixel_nearest: bool,
+) -> Handle<Image> {
+    asset_server
+        .load_builder()
+        .with_settings(move |s: &mut bevy::image::ImageLoaderSettings| {
+            s.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+            if pixel_nearest {
+                s.sampler = bevy::image::ImageSampler::nearest();
+            }
+        })
+        .load(path)
 }
 
 #[derive(Default)]
@@ -88,9 +107,11 @@ pub(super) fn get_or_load_sparrow(
     }
     let (layout, indices) = atlas.build_layout();
     let frame_sizes = compute_sparrow_frame_sizes(&atlas, &indices);
-    let texture = ctx
-        .asset_server
-        .load(ctx.mods.to_asset_server_path(&png));
+    let texture = load_gpu_only_texture(
+        ctx.asset_server,
+        ctx.mods.to_asset_server_path(&png),
+        ctx.is_pixel,
+    );
     let layout_handle = layouts.add(layout);
     let src_idx = sources.len();
     sources.push(SheetSource {
@@ -130,7 +151,7 @@ pub(crate) fn load_animate_textures(
         .map(|(i, layout)| {
             let tex = if i < disk_count {
                 let img_rel = mods.to_asset_server_path(&dir.join(format!("spritemap{}.png", i + 1)));
-                let handle: Handle<Image> = asset_server.load(img_rel);
+                let handle: Handle<Image> = load_gpu_only_texture(asset_server, img_rel, false);
                 if let Some(tr) = preload.as_deref_mut() {
                     tr.register_handle(handle.clone());
                 }
@@ -235,9 +256,11 @@ pub(super) fn get_or_load_packer(
                 .map(|idx| (idx, [f.w as f32, f.h as f32]))
         })
         .collect();
-    let texture = ctx
-        .asset_server
-        .load(ctx.mods.to_asset_server_path(&png));
+    let texture = load_gpu_only_texture(
+        ctx.asset_server,
+        ctx.mods.to_asset_server_path(&png),
+        ctx.is_pixel,
+    );
     let layout_handle = layouts.add(layout);
     let src_idx = sources.len();
     sources.push(SheetSource {

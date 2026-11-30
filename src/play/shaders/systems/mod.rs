@@ -1,7 +1,7 @@
-mod attach;
-mod commands;
-mod events;
-mod update;
+pub(crate) mod attach;
+pub(crate) mod commands;
+pub(crate) mod events;
+pub(crate) mod update;
 
 use bevy::prelude::*;
 
@@ -153,7 +153,7 @@ impl StageShaderRuntime {
     }
 }
 
-pub(super) fn to_char_shader_role(role: CharacterRole) -> CharShaderRole {
+pub(crate) fn to_char_shader_role(role: CharacterRole) -> CharShaderRole {
     match role {
         CharacterRole::Player => CharShaderRole::Player,
         CharacterRole::Opponent | CharacterRole::Other => CharShaderRole::Opponent,
@@ -161,13 +161,13 @@ pub(super) fn to_char_shader_role(role: CharacterRole) -> CharShaderRole {
     }
 }
 
-pub(super) fn aux_path_for_config(cfg: &SpriteShaderConfig) -> Option<&str> {
+pub(crate) fn aux_path_for_config(cfg: &SpriteShaderConfig) -> Option<&str> {
     cfg.overlay_path
         .as_deref()
         .or(cfg.drop_shadow.alt_mask_path.as_deref())
 }
 
-pub(super) fn load_aux_handle(
+pub(crate) fn load_aux_handle(
     mods: &ModRegistry,
     asset_server: &AssetServer,
     rel_path: Option<&str>,

@@ -19,6 +19,18 @@ pub enum LogLevel {
 }
 
 #[derive(Debug, Clone)]
+pub struct ScrollVelocityPoint {
+    pub time_ms: f64,
+    pub velocity: Option<f64>,
+    pub start_velocity: Option<f64>,
+    pub jump_ms: Option<f64>,
+    pub duration_steps: Option<f64>,
+    pub duration_s: f64,
+    pub ease: String,
+    pub ease_dir: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum ScriptCommand {
     Log {
         level: LogLevel,
@@ -44,10 +56,27 @@ pub enum ScriptCommand {
         duration_s: f64,
         ease: String,
     },
+    SetScrollSpeed {
+        target: f64,
+        side: String,
+    },
     TweenScrollSpeed {
         target: f64,
         duration_s: f64,
         ease: String,
+        side: String,
+    },
+    AddScrollVelocity {
+        point: ScrollVelocityPoint,
+        side: String,
+        replace_same_time: bool,
+    },
+    SetScrollVelocities {
+        entries: Vec<ScrollVelocityPoint>,
+        side: String,
+    },
+    ClearScrollVelocities {
+        side: String,
     },
     FocusCameraTarget(String),
     CameraBop {
@@ -156,6 +185,8 @@ pub enum ScriptCommand {
         char_id: String,
         offset: [f32; 2],
         z_offset: i32,
+        flip_y: bool,
+        alpha: Option<f32>,
     },
     ClearCharUnderlay {
         target: String,

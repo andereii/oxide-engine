@@ -85,6 +85,34 @@ pub fn parse_raw_song_event(time_ms: f64, kind: String, v: serde_json::Value) ->
             ev.ease_dir = get_string(v, "easeDir").unwrap_or_else(|| "In".to_string());
             ev.strumline_target = get_string(v, "strumline").unwrap_or_default();
         }
+        "ScrollVelocity" => {
+            ev.scroll_velocity = get_float(v, "velocity")
+                .or_else(|| get_float(v, "scrollVelocity"))
+                .or_else(|| get_float(v, "sv"))
+                .or_else(|| get_float(v, "multiplier"))
+                .or_else(|| get_float(v, "scroll"))
+                .or_else(|| v.as_f64());
+            ev.start_velocity = get_float(v, "startVelocity")
+                .or_else(|| get_float(v, "start"))
+                .or_else(|| get_float(v, "startScroll"));
+            ev.jump_ms = get_float(v, "jump")
+                .or_else(|| get_float(v, "jumpMs"))
+                .or_else(|| get_float(v, "teleport"))
+                .or_else(|| get_float(v, "teleportMs"));
+            ev.use_start = get_bool(v, "useStart").unwrap_or(false);
+            if let Some(ms) = get_float(v, "durationMs")
+                .or_else(|| get_float(v, "duration_ms"))
+                .or_else(|| get_float(v, "ms"))
+            {
+                ev.duration_s = (ms / 1000.0).max(0.0);
+                ev.duration_steps = None;
+            } else {
+                ev.duration_steps = get_float(v, "duration");
+            }
+            ev.ease = get_string(v, "ease").unwrap_or_else(|| "linear".to_string());
+            ev.ease_dir = get_string(v, "easeDir").unwrap_or_else(|| "In".to_string());
+            ev.strumline_target = get_string(v, "strumline").unwrap_or_default();
+        }
         "RenderDistance" => {
             ev.render_distance_ms = get_float(v, "distance");
             ev.use_default_render_distance = get_bool(v, "useDefault").unwrap_or(false);
@@ -339,59 +367,4 @@ fn get_bool(v: &Value, key: &str) -> Option<bool> {
 
 fn get_string(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(ToString::to_string)
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use crate::play::types::PlayStateParams;
-
-    use super::*;
-
-    #[test]
-    fn set_health_icon_maps_native_char_indices_and_scale() {
-        let mut state = PlayState::new(PlayStateParams::default());
-        let ev_dad = parse_raw_song_event(
-            1000.0,
-            "SetHealthIcon".to_string(),
-            json!({ "char": 1, "id": "tankman-bloody", "scale": 1.25 }),
-        );
-        state.apply_due_song_event(&ev_dad);
-
-        assert_eq!(state.pending_event_commands.len(), 2);
-        assert!(matches!(
-            &state.pending_event_commands[0],
-            ScriptCommand::SetIcon { side, char_id } if side == "dad" && char_id == "tankman-bloody"
-        ));
-        assert!(matches!(
-            &state.pending_event_commands[1],
-            ScriptCommand::SetIconScale { side, scale }
-                if side == "dad" && (*scale - 1.25).abs() < 1e-5
-        ));
-
-        state.pending_event_commands.clear();
-        let ev_bf = parse_raw_song_event(
-            2000.0,
-            "SetHealthIcon".to_string(),
-            json!({ "char": 0, "charId": "pico" }),
-        );
-        state.apply_due_song_event(&ev_bf);
-        assert!(matches!(
-            state.pending_event_commands.as_slice(),
-            [ScriptCommand::SetIcon { side, char_id }] if side == "bf" && char_id == "pico"
-        ));
-
-        state.pending_event_commands.clear();
-        let ev_str = parse_raw_song_event(
-            3000.0,
-            "SetHealthIcon".to_string(),
-            json!({ "char": "gf", "icon": "nene" }),
-        );
-        state.apply_due_song_event(&ev_str);
-        assert!(matches!(
-            state.pending_event_commands.as_slice(),
-            [ScriptCommand::SetIcon { side, char_id }] if side == "gf" && char_id == "nene"
-        ));
-    }
 }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bevy::prelude::KeyCode;
 
 use crate::utils::constants::{
@@ -62,7 +64,7 @@ pub struct Strumline {
     pub held_keys: [Vec<KeyCode>; KEY_COUNT],
     pub active_holds: [Option<ActiveHold>; KEY_COUNT],
     pub receptors: [ReceptorState; KEY_COUNT],
-    pub scroll_velocity: Option<ScrollVelocityTimeline>,
+    pub scroll_velocity: Option<Arc<ScrollVelocityTimeline>>,
     pub lag_state: ScrollLagState,
     pub song_position_ms: f64,
     pub visual_song_position: f64,
@@ -165,7 +167,10 @@ impl Strumline {
     }
 
     pub fn note_y_at(&self, lane: usize, note_time_ms: f64, song_pos_ms: f64) -> f32 {
-        let distance_ms = note_time_ms - song_pos_ms;
+        let distance_ms = match &self.scroll_velocity {
+            Some(sv) => sv.distance_ms(song_pos_ms, note_time_ms),
+            None => note_time_ms - song_pos_ms,
+        };
         self.lane_y(lane) + (distance_ms * self.scroll_rate()) as f32
     }
 
@@ -190,8 +195,12 @@ impl Strumline {
     }
 
     pub fn handle_skipped_notes(&mut self, song_pos_ms: f64) {
+        self.handle_skipped_notes_with(song_pos_ms, HIT_WINDOW_MS);
+    }
+
+    pub fn handle_skipped_notes_with(&mut self, song_pos_ms: f64, hit_window_ms: f64) {
         for note in &mut self.notes {
-            if !note.has_been_hit && song_pos_ms > note.data.time_ms + HIT_WINDOW_MS {
+            if !note.has_been_hit && song_pos_ms > note.data.time_ms + hit_window_ms {
                 note.has_missed = true;
                 note.handled_miss = true;
                 note.killed = true;

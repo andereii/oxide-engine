@@ -83,6 +83,8 @@ pub struct ActiveHold {
     pub handled_miss: bool,
     pub scoreable: bool,
     pub hit_base: bool,
+    pub body_judged: bool,
+    pub body_broken: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -96,6 +98,15 @@ pub fn process_note_window(
     song_pos_ms: f64,
     is_controlled: bool,
 ) -> HitWindowResult {
+    process_note_window_with(note, song_pos_ms, is_controlled, HIT_WINDOW_MS)
+}
+
+pub fn process_note_window_with(
+    note: &mut NoteSprite,
+    song_pos_ms: f64,
+    is_controlled: bool,
+    hit_window_ms: f64,
+) -> HitWindowResult {
     if note.has_missed || note.has_been_hit || note.killed {
         return HitWindowResult {
             botplay_hit: false,
@@ -104,8 +115,8 @@ pub fn process_note_window(
     }
 
     let center = note.data.time_ms;
-    let start = center - HIT_WINDOW_MS;
-    let end = center + HIT_WINDOW_MS;
+    let start = center - hit_window_ms;
+    let end = center + hit_window_ms;
 
     if song_pos_ms > end {
         note.too_early = false;

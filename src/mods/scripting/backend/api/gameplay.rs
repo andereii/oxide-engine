@@ -1,8 +1,9 @@
-use crate::scripting::api::ScriptCommand;
+use crate::scripting::api::{ScrollVelocityPoint, ScriptCommand};
 use crate::scripting::value::ScriptValue;
 
 use super::bindings::{
     ScriptApiEntry, arg, arg_bool, arg_f32, arg_f64, arg_i64, arg_list, arg_str, arg_usize,
+    val_f64,
 };
 use super::context::ScriptContext;
 
@@ -172,20 +173,393 @@ fn api_lock_keys(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<Script
     Ok(ScriptValue::Null)
 }
 
-fn api_scroll(ctx: &mut ScriptContext, _: &[ScriptValue]) -> Result<ScriptValue, String> {
+fn is_opponent_side(side: &str) -> bool {
+    matches!(
+        side.trim().to_ascii_lowercase().as_str(),
+        "opponent" | "opp" | "dad" | "p2" | "1"
+    )
+}
+
+fn sv_timeline_for_side<'a>(
+    ctx: &'a ScriptContext,
+    side: &str,
+) -> Option<&'a crate::play::notes::data::ScrollVelocityTimeline> {
+    if is_opponent_side(side) {
+        ctx.snapshot.opponent_sv.as_deref()
+    } else {
+        ctx.snapshot.player_sv.as_deref()
+    }
+}
+
+fn sv_vel_at_side(ctx: &ScriptContext, time_ms: f64, side: &str) -> f64 {
+    sv_timeline_for_side(ctx, side).map_or(1.0, |sv| sv.velocity_at(time_ms))
+}
+
+fn sv_pos_at_side(ctx: &ScriptContext, time_ms: f64, side: &str) -> f64 {
+    sv_timeline_for_side(ctx, side).map_or(time_ms, |sv| sv.scroll_position_at(time_ms))
+}
+
+fn parse_sv_point_from_value(val: &ScriptValue) -> Result<ScrollVelocityPoint, String> {
+    match val {
+        ScriptValue::List(items) => {
+            let time_ms = val_f64(items.first().ok_or("sv pair missing time")?)?;
+            let velocity = val_f64(items.get(1).ok_or("sv pair missing velocity")?)?;
+            Ok(ScrollVelocityPoint {
+                time_ms,
+                velocity: Some(velocity),
+                start_velocity: None,
+                jump_ms: None,
+                duration_steps: None,
+                duration_s: 0.0,
+                ease: "linear".to_string(),
+                ease_dir: "In".to_string(),
+            })
+        }
+        ScriptValue::Map(m) => {
+            let time_ms = m
+                .get("time")
+                .or_else(|| m.get("time_ms"))
+                .or_else(|| m.get("t"))
+                .map(val_f64)
+                .transpose()?
+                .ok_or_else(|| "sv entry missing 'time'".to_string())?;
+            let velocity = m
+                .get("velocity")
+                .or_else(|| m.get("sv"))
+                .or_else(|| m.get("multiplier"))
+                .or_else(|| m.get("scroll"))
+                .map(val_f64)
+                .transpose()?;
+            let jump_ms = m
+                .get("jump")
+                .or_else(|| m.get("jump_ms"))
+                .or_else(|| m.get("teleport"))
+                .or_else(|| m.get("teleport_ms"))
+                .map(val_f64)
+                .transpose()?;
+            if velocity.is_none() && jump_ms.is_none() {
+                return Err("sv entry missing 'velocity' or 'jump'".to_string());
+            }
+            let start_velocity = m
+                .get("startVelocity")
+                .or_else(|| m.get("start_velocity"))
+                .or_else(|| m.get("start"))
+                .map(val_f64)
+                .transpose()?;
+            let duration_s = m
+                .get("durationMs")
+                .or_else(|| m.get("duration_ms"))
+                .or_else(|| m.get("ms"))
+                .map(val_f64)
+                .transpose()?
+                .map_or(0.0, |ms| (ms / 1000.0).max(0.0));
+            let duration_steps = if duration_s > 0.0 {
+                None
+            } else {
+                m.get("duration").map(val_f64).transpose()?
+            };
+            let ease = m
+                .get("ease")
+                .and_then(ScriptValue::as_str)
+                .unwrap_or("linear")
+                .to_string();
+            let ease_dir = m
+                .get("easeDir")
+                .or_else(|| m.get("ease_dir"))
+                .and_then(ScriptValue::as_str)
+                .unwrap_or("In")
+                .to_string();
+            Ok(ScrollVelocityPoint {
+                time_ms,
+                velocity,
+                start_velocity,
+                jump_ms,
+                duration_steps,
+                duration_s,
+                ease,
+                ease_dir,
+            })
+        }
+        other => Err(format!(
+            "expected map or [time, velocity] pair for SV entry, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+fn api_scroll(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<ScriptValue, String> {
+    if let Some(side_val) = args.first()
+        && let Some(side) = side_val.as_str()
+        && is_opponent_side(side)
+    {
+        return Ok(ScriptValue::Float(ctx.snapshot.opponent_scroll_speed));
+    }
     Ok(ScriptValue::Float(ctx.mutable.scroll_speed))
 }
+
 fn api_set_scroll(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<ScriptValue, String> {
-    ctx.mutable.scroll_speed = arg_f64(args, 0)?;
-    ctx.mutable.dirty_scroll_speed = true;
+    let speed = arg_f64(args, 0)?;
+    if args.len() >= 2 {
+        let side = arg_str(args, 1)?.to_string();
+        if !is_opponent_side(&side) {
+            ctx.mutable.scroll_speed = speed.max(0.05);
+        }
+        ctx.commands.push(ScriptCommand::SetScrollSpeed { target: speed, side });
+    } else {
+        ctx.mutable.scroll_speed = speed;
+        ctx.mutable.dirty_scroll_speed = true;
+    }
     Ok(ScriptValue::Null)
 }
+
 fn api_tween_scroll(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<ScriptValue, String> {
+    let side = if args.len() >= 4 {
+        arg_str(args, 3)?.to_string()
+    } else {
+        "both".to_string()
+    };
     ctx.commands.push(ScriptCommand::TweenScrollSpeed {
         target: arg_f64(args, 0)?,
         duration_s: arg_f64(args, 1)?.max(0.0),
         ease: arg_str(args, 2)?.to_string(),
+        side,
     });
+    Ok(ScriptValue::Null)
+}
+
+fn api_scroll_vel(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<ScriptValue, String> {
+    let side = if args.is_empty() { "player" } else { arg_str(args, 0)? };
+    Ok(ScriptValue::Float(sv_vel_at_side(
+        ctx,
+        ctx.snapshot.song_position_ms,
+        side,
+    )))
+}
+
+fn api_scroll_vel_at(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<ScriptValue, String> {
+    let time_ms = arg_f64(args, 0)?;
+    let side = if args.len() >= 2 { arg_str(args, 1)? } else { "player" };
+    Ok(ScriptValue::Float(sv_vel_at_side(ctx, time_ms, side)))
+}
+
+fn api_scroll_pos(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<ScriptValue, String> {
+    let (time_ms, side) = match args.len() {
+        0 => (ctx.snapshot.song_position_ms, "player"),
+        1 => {
+            if let Some(s) = args[0].as_str() {
+                (ctx.snapshot.song_position_ms, s)
+            } else {
+                (arg_f64(args, 0)?, "player")
+            }
+        }
+        _ => (arg_f64(args, 0)?, arg_str(args, 1)?),
+    };
+    Ok(ScriptValue::Float(sv_pos_at_side(ctx, time_ms, side)))
+}
+
+fn api_set_scroll_vel(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<ScriptValue, String> {
+    let vel = arg_f64(args, 0)?;
+    let side = if args.len() >= 2 {
+        arg_str(args, 1)?.to_string()
+    } else {
+        "both".to_string()
+    };
+    ctx.commands.push(ScriptCommand::AddScrollVelocity {
+        point: ScrollVelocityPoint {
+            time_ms: ctx.snapshot.song_position_ms.max(0.0),
+            velocity: Some(vel),
+            start_velocity: None,
+            jump_ms: None,
+            duration_steps: Some(0.0),
+            duration_s: 0.0,
+            ease: "INSTANT".to_string(),
+            ease_dir: "In".to_string(),
+        },
+        side,
+        replace_same_time: true,
+    });
+    Ok(ScriptValue::Null)
+}
+
+fn api_add_scroll_vel(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<ScriptValue, String> {
+    let time_ms = arg_f64(args, 0)?;
+    let velocity = arg_f64(args, 1)?;
+    let mut side = "both".to_string();
+    let mut start_velocity = None;
+    let mut jump_ms = None;
+    let mut duration_steps = Some(0.0);
+    let mut duration_s = 0.0;
+    let mut ease = "linear".to_string();
+    let mut ease_dir = "In".to_string();
+
+    if args.len() == 3 {
+        match arg(args, 2)? {
+            ScriptValue::Map(m) => {
+                if let Some(s) = m.get("strumline").or_else(|| m.get("side")).and_then(ScriptValue::as_str) {
+                    side = s.to_string();
+                }
+                start_velocity = m
+                    .get("startVelocity")
+                    .or_else(|| m.get("start_velocity"))
+                    .or_else(|| m.get("start"))
+                    .map(val_f64)
+                    .transpose()?;
+                jump_ms = m
+                    .get("jump")
+                    .or_else(|| m.get("jump_ms"))
+                    .or_else(|| m.get("teleport"))
+                    .map(val_f64)
+                    .transpose()?;
+                if let Some(ms) = m
+                    .get("durationMs")
+                    .or_else(|| m.get("duration_ms"))
+                    .or_else(|| m.get("ms"))
+                    .map(val_f64)
+                    .transpose()?
+                {
+                    duration_s = (ms / 1000.0).max(0.0);
+                    duration_steps = None;
+                } else if let Some(steps) = m.get("duration").map(val_f64).transpose()? {
+                    duration_steps = Some(steps);
+                }
+                if let Some(e) = m.get("ease").and_then(ScriptValue::as_str) {
+                    ease = e.to_string();
+                }
+                if let Some(ed) = m
+                    .get("easeDir")
+                    .or_else(|| m.get("ease_dir"))
+                    .and_then(ScriptValue::as_str)
+                {
+                    ease_dir = ed.to_string();
+                }
+            }
+            _ => side = arg_str(args, 2)?.to_string(),
+        }
+    } else if args.len() >= 4 {
+        side = arg_str(args, 2)?.to_string();
+        duration_steps = Some(arg_f64(args, 3)?.max(0.0));
+        if args.len() >= 5 {
+            ease = arg_str(args, 4)?.to_string();
+        }
+        if args.len() >= 6 {
+            start_velocity = Some(arg_f64(args, 5)?);
+        }
+    }
+
+    ctx.commands.push(ScriptCommand::AddScrollVelocity {
+        point: ScrollVelocityPoint {
+            time_ms,
+            velocity: Some(velocity),
+            start_velocity,
+            jump_ms,
+            duration_steps,
+            duration_s,
+            ease,
+            ease_dir,
+        },
+        side,
+        replace_same_time: false,
+    });
+    Ok(ScriptValue::Null)
+}
+
+fn api_tween_scroll_vel(
+    ctx: &mut ScriptContext,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, String> {
+    let vel = arg_f64(args, 0)?;
+    let duration_s = arg_f64(args, 1)?.max(0.0);
+    let ease = if args.len() >= 3 {
+        arg_str(args, 2)?.to_string()
+    } else {
+        "linear".to_string()
+    };
+    let side = if args.len() >= 4 {
+        arg_str(args, 3)?.to_string()
+    } else {
+        "both".to_string()
+    };
+    let now_ms = ctx.snapshot.song_position_ms.max(0.0);
+    let start_vel = sv_vel_at_side(ctx, now_ms, &side);
+    ctx.commands.push(ScriptCommand::AddScrollVelocity {
+        point: ScrollVelocityPoint {
+            time_ms: now_ms,
+            velocity: Some(vel),
+            start_velocity: Some(start_vel),
+            jump_ms: None,
+            duration_steps: None,
+            duration_s,
+            ease,
+            ease_dir: "In".to_string(),
+        },
+        side,
+        replace_same_time: true,
+    });
+    Ok(ScriptValue::Null)
+}
+
+fn api_set_scroll_velocities(
+    ctx: &mut ScriptContext,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, String> {
+    let raw_list = arg_list(args, 0)?;
+    let side = if args.len() >= 2 {
+        arg_str(args, 1)?.to_string()
+    } else {
+        "both".to_string()
+    };
+    let mut entries = Vec::with_capacity(raw_list.len());
+    for item in raw_list {
+        entries.push(parse_sv_point_from_value(item)?);
+    }
+    ctx.commands
+        .push(ScriptCommand::SetScrollVelocities { entries, side });
+    Ok(ScriptValue::Null)
+}
+
+fn api_scroll_teleport(
+    ctx: &mut ScriptContext,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, String> {
+    let delta_ms = arg_f64(args, 0)?;
+    let time_ms = if args.len() >= 2 {
+        arg_f64(args, 1)?
+    } else {
+        ctx.snapshot.song_position_ms.max(0.0)
+    };
+    let side = if args.len() >= 3 {
+        arg_str(args, 2)?.to_string()
+    } else {
+        "both".to_string()
+    };
+    ctx.commands.push(ScriptCommand::AddScrollVelocity {
+        point: ScrollVelocityPoint {
+            time_ms,
+            velocity: None,
+            start_velocity: None,
+            jump_ms: Some(delta_ms),
+            duration_steps: Some(0.0),
+            duration_s: 0.0,
+            ease: "INSTANT".to_string(),
+            ease_dir: "In".to_string(),
+        },
+        side,
+        replace_same_time: false,
+    });
+    Ok(ScriptValue::Null)
+}
+
+fn api_clear_scroll_vel(
+    ctx: &mut ScriptContext,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, String> {
+    let side = if args.is_empty() {
+        "both".to_string()
+    } else {
+        arg_str(args, 0)?.to_string()
+    };
+    ctx.commands
+        .push(ScriptCommand::ClearScrollVelocities { side });
     Ok(ScriptValue::Null)
 }
 
@@ -555,9 +929,34 @@ pub(crate) fn api_entries() -> Vec<ScriptApiEntry> {
         ScriptApiEntry::new(&["can_pause"], &[0], api_can_pause),
         ScriptApiEntry::new(&["set_can_pause"], &[1], api_set_can_pause),
         ScriptApiEntry::new(&["lock_keys"], &[1], api_lock_keys),
-        ScriptApiEntry::new(&["scroll"], &[0], api_scroll),
-        ScriptApiEntry::new(&["set_scroll"], &[1], api_set_scroll),
-        ScriptApiEntry::new(&["tween_scroll"], &[3], api_tween_scroll),
+        ScriptApiEntry::new(&["scroll"], &[0, 1], api_scroll),
+        ScriptApiEntry::new(&["set_scroll", "set_scroll_speed"], &[1, 2], api_set_scroll),
+        ScriptApiEntry::new(&["tween_scroll", "tween_scroll_speed"], &[3, 4], api_tween_scroll),
+        ScriptApiEntry::new(
+            &["scroll_vel", "scroll_velocity", "get_scroll_velocity"],
+            &[0, 1],
+            api_scroll_vel,
+        ),
+        ScriptApiEntry::new(&["scroll_vel_at", "scroll_velocity_at"], &[1, 2], api_scroll_vel_at),
+        ScriptApiEntry::new(&["scroll_pos", "scroll_position"], &[0, 1, 2], api_scroll_pos),
+        ScriptApiEntry::new(&["set_scroll_vel", "set_scroll_velocity"], &[1, 2], api_set_scroll_vel),
+        ScriptApiEntry::new(
+            &["add_scroll_vel", "add_scroll_velocity"],
+            &[2, 3, 4, 5, 6],
+            api_add_scroll_vel,
+        ),
+        ScriptApiEntry::new(
+            &["tween_scroll_vel", "tween_scroll_velocity"],
+            &[2, 3, 4],
+            api_tween_scroll_vel,
+        ),
+        ScriptApiEntry::new(&["set_scroll_velocities"], &[1, 2], api_set_scroll_velocities),
+        ScriptApiEntry::new(&["scroll_teleport"], &[1, 2, 3], api_scroll_teleport),
+        ScriptApiEntry::new(
+            &["clear_scroll_vel", "clear_scroll_velocities", "reset_scroll_vel", "reset_scroll_velocities"],
+            &[0, 1],
+            api_clear_scroll_vel,
+        ),
         ScriptApiEntry::new(&["rate"], &[0], api_rate),
         ScriptApiEntry::new(&["set_rate"], &[1], api_set_rate),
         ScriptApiEntry::new(&["downscroll"], &[0], api_downscroll),

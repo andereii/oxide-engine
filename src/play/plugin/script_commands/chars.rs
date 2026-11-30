@@ -442,6 +442,8 @@ pub(super) fn handle_char_cmd(
             char_id,
             offset,
             z_offset,
+            flip_y,
+            alpha,
         } => {
             let mut parent_specs = Vec::new();
             for (_, actor) in scripts.actors.iter() {
@@ -449,21 +451,31 @@ pub(super) fn handle_char_cmd(
                     let mut underlay_slot = actor.slot.clone();
                     underlay_slot.layer = underlay_slot.layer.saturating_add(*z_offset);
                     underlay_slot.opacity = 1.0;
-                    parent_specs.push((actor.role, underlay_slot, actor.facing_flip_x));
+                    parent_specs.push((
+                        actor.role,
+                        actor.id.clone(),
+                        underlay_slot,
+                        actor.facing_flip_x,
+                    ));
                 }
             }
             if !parent_specs.is_empty() {
                 for (ent, actor) in scripts.actors.iter() {
                     if let Some(cfg) = actor.mirror_of
-                        && parent_specs.iter().any(|(r, _, _)| *r == cfg.parent_role)
+                        && parent_specs.iter().any(|(r, _, _, _)| *r == cfg.parent_role)
                     {
                         despawn_actor_with_parts(commands, ent, &actor);
                     }
                 }
-                for (parent_role, underlay_slot, parent_flip_x) in parent_specs {
+                for (parent_role, parent_id, underlay_slot, parent_flip_x) in parent_specs {
+                    let resolved_id = if char_id.trim().is_empty() {
+                        parent_id.as_str()
+                    } else {
+                        char_id.as_str()
+                    };
                     if let Ok(mut loaded) = load_single_character(
                         &scripts.mods,
-                        char_id,
+                        resolved_id,
                         parent_role,
                         underlay_slot,
                         &scripts.asset_server,
@@ -480,6 +492,8 @@ pub(super) fn handle_char_cmd(
                             Some(CharacterUnderlayConfig {
                                 parent_role,
                                 offset: *offset,
+                                flip_y: *flip_y,
+                                fixed_alpha: *alpha,
                             }),
                         );
                     }

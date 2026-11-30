@@ -168,17 +168,31 @@ pub(super) fn tick_play_state(
     mut loading_screen: ResMut<LoadingScreenState>,
     mut load_pipeline: ResMut<PlayLoadPipeline>,
     sound_tray: Option<Res<crate::ui::SoundTrayState>>,
+    preferences: Option<Res<crate::core::preferences::UserPreferences>>,
 ) {
     state.master_volume = sound_tray
         .as_deref()
         .map_or(1.0, |st| f64::from(st.effective_volume()));
+    let auto_pause_enabled = preferences
+        .as_deref()
+        .is_none_or(|p| p.snapshot().auto_pause);
     for ev in focus_events.read() {
         let kind = if ev.focused {
             HookKind::FocusGained
         } else {
+            if auto_pause_enabled
+                && state.may_pause_game
+                && matches!(state.phase, PlayPhase::Playing | PlayPhase::Countdown)
+            {
+                state.pause(super::super::types::PauseMode::Standard);
+            }
             HookKind::FocusLost
         };
-        state.pending_hooks.push((kind.clone(), ScriptEvent::new(kind)));
+        if scripts.script_host.has_hook_listeners(&kind) {
+            state
+                .pending_hooks
+                .push((kind.clone(), ScriptEvent::new(kind)));
+        }
     }
     if exit_events.read().next().is_some() {
         let exit_cmds = state.run_script_hooks(
@@ -255,6 +269,16 @@ pub(super) fn tick_play_state(
             }
         }
         audio_res.sync.was_paused = false;
+    }
+
+    if matches!(state.phase, PlayPhase::Paused(_))
+        && !state.needs_reset
+        && hud_texts.pending_seek.0.is_none()
+        && state.pending_hooks.is_empty()
+        && scripts.pending_ecs.0.is_empty()
+        && state.pending_event_commands.is_empty()
+    {
+        return;
     }
 
     if state.needs_reset {

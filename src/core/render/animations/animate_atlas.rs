@@ -207,7 +207,7 @@ impl AnimateAtlas {
                     TextureDimension::D2,
                     sheet.rgba.clone(),
                     TextureFormat::Rgba8UnormSrgb,
-                    RenderAssetUsages::default(),
+                    RenderAssetUsages::RENDER_WORLD,
                 )
             })
             .collect()

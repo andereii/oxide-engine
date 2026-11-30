@@ -231,6 +231,7 @@ pub fn load_single_character(
         mods,
         char_id,
         asset_server,
+        is_pixel: data.is_pixel,
     };
 
     {
@@ -349,6 +350,7 @@ pub fn ensure_character_gameover_anims_loaded(
         mods,
         char_id: &actor.id,
         asset_server,
+        is_pixel: actor.data.is_pixel,
     };
     {
         let mut target = AnimLoadTarget {
@@ -399,18 +401,10 @@ pub fn append_character_sidecar_scripts(
         if already_loaded {
             continue;
         }
-        let mut mod_id = "assets".to_string();
-        let mut rel_path = candidate
-            .strip_prefix(&mods.assets_dir)
-            .unwrap_or(&candidate)
-            .to_string_lossy()
-            .replace('\\', "/");
-        for m in &mods.mods {
-            if let Ok(rel) = candidate.strip_prefix(&m.root) {
-                mod_id = m.manifest.id.clone();
-                rel_path = rel.to_string_lossy().replace('\\', "/");
-                break;
-            }
+        let (mod_id, rel_path) = mods.mod_id_and_rel_for_path(&candidate);
+        if let Err(reason) = mods.mod_allows_script_extension(&mod_id, ext) {
+            warn!("Skipping character sidecar script {}: {reason}", candidate.display());
+            continue;
         }
         discovered.push(DiscoveredScript {
             id: format!("character:{char_id}:{stem}.{ext}"),

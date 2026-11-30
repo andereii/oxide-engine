@@ -42,6 +42,7 @@ pub struct HudSubtitleGlyph {
 pub struct SubtitleVisualPool {
     pub font: Handle<Font>,
     pub glyph_entities: Vec<Entity>,
+    pub(crate) needs_exit_reset: bool,
 }
 
 /// Spawns the HUD subtitle visual pool (line slots + expandable per-letter glyphs).
@@ -78,6 +79,7 @@ pub fn spawn_subtitle_visuals(commands: &mut Commands, font: Handle<Font>) {
     let mut pool = SubtitleVisualPool {
         font,
         glyph_entities: Vec::with_capacity(INITIAL_GLYPH_POOL),
+        needs_exit_reset: false,
     };
     ensure_glyph_pool(
         commands,
@@ -399,6 +401,9 @@ pub fn sync_subtitles(
     let Some(ref mut pool) = pool else {
         return;
     };
+    if !pool.needs_exit_reset {
+        pool.needs_exit_reset = true;
+    }
 
     let cfg = &state.subtitle_config;
     let downscroll = state.player_strumline.is_downscroll;
@@ -689,4 +694,67 @@ pub fn sync_subtitles(
         }
         *vis = Visibility::Visible;
     }
+}
+
+/// Clears displayed subtitle strings and trims excess dynamically grown glyph entities back down
+/// to [`INITIAL_GLYPH_POOL`] when outside `PlayScene`.
+#[allow(clippy::type_complexity)]
+pub fn cleanup_subtitles_when_exited(
+    mut commands: Commands,
+    pool_opt: Option<ResMut<SubtitleVisualPool>>,
+    mut lines_q: Query<
+        (&mut Text2d, &mut TextColor, Option<&mut bevy::sprite::Text2dShadow>),
+        With<HudSubtitleLineSlot>,
+    >,
+    mut glyphs_q: Query<
+        (
+            Entity,
+            &HudSubtitleGlyph,
+            &mut Text2d,
+            &mut TextColor,
+            Option<&mut bevy::sprite::Text2dShadow>,
+        ),
+        Without<HudSubtitleLineSlot>,
+    >,
+) {
+    let Some(mut pool) = pool_opt else {
+        return;
+    };
+    if !pool.needs_exit_reset {
+        return;
+    }
+    pool.needs_exit_reset = false;
+    for (mut text2d, mut color, shadow_opt) in &mut lines_q {
+        if !text2d.0.is_empty() {
+            text2d.0.clear();
+            color.0 = Color::srgba(1.0, 1.0, 1.0, 0.0);
+            if let Some(mut shadow) = shadow_opt {
+                shadow.color = Color::srgba(0.0, 0.0, 0.0, 0.0);
+            }
+        }
+    }
+    if pool.glyph_entities.len() <= INITIAL_GLYPH_POOL {
+        for (_, _, mut text2d, mut color, shadow_opt) in &mut glyphs_q {
+            if !text2d.0.is_empty() {
+                text2d.0.clear();
+                color.0 = Color::srgba(1.0, 1.0, 1.0, 0.0);
+                if let Some(mut shadow) = shadow_opt {
+                    shadow.color = Color::srgba(0.0, 0.0, 0.0, 0.0);
+                }
+            }
+        }
+        return;
+    }
+    for (ent, glyph, mut text2d, mut color, shadow_opt) in &mut glyphs_q {
+        if glyph.glyph_idx >= INITIAL_GLYPH_POOL {
+            commands.entity(ent).despawn();
+        } else if !text2d.0.is_empty() {
+            text2d.0.clear();
+            color.0 = Color::srgba(1.0, 1.0, 1.0, 0.0);
+            if let Some(mut shadow) = shadow_opt {
+                shadow.color = Color::srgba(0.0, 0.0, 0.0, 0.0);
+            }
+        }
+    }
+    pool.glyph_entities.truncate(INITIAL_GLYPH_POOL);
 }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::scripting::value::ScriptLanguage;
 use crate::utils::constants::{
     DEFAULT_MOD_API_VERSION, DEFAULT_MOD_DESCRIPTION, DEFAULT_MOD_PRIORITY, DEFAULT_MOD_VERSION,
     MOD_MANIFEST_JSON, MOD_MANIFEST_TOML, POLYMOD_META_JSON, SCRIPT_EXT_DISABLED,
@@ -30,6 +31,8 @@ pub enum ModError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("invalid scripting language '{value}' in manifest {path}")]
+    InvalidScriptingLanguage { path: PathBuf, value: String },
     #[error("invalid relative VFS path '{0}'")]
     InvalidPath(String),
     #[error("asset not found in VFS: '{0}'")]
@@ -100,6 +103,13 @@ struct RawModManifest {
     version: Option<String>,
     mod_version: Option<String>,
     api_version: String,
+    #[serde(
+        alias = "script_language",
+        alias = "scripting_language",
+        alias = "scriptLanguage",
+        alias = "scriptingLanguage"
+    )]
+    scripting: Option<String>,
     license: Option<String>,
     homepage: Option<String>,
     enabled: bool,
@@ -122,6 +132,7 @@ impl Default for RawModManifest {
             version: None,
             mod_version: None,
             api_version: DEFAULT_MOD_API_VERSION.to_string(),
+            scripting: None,
             license: None,
             homepage: None,
             enabled: true,
@@ -154,6 +165,9 @@ pub struct ModManifest {
     pub authors: Vec<String>,
     pub version: String,
     pub api_version: String,
+    /// Declared scripting language for this mod (e.g. `Lua`, `Rhai`).
+    /// Mods containing scripts must declare a single language; cross-scripting is not supported.
+    pub scripting: Option<ScriptLanguage>,
     pub license: Option<String>,
     pub homepage: Option<String>,
     pub enabled: bool,
@@ -172,6 +186,7 @@ impl ModManifest {
             authors: Vec::new(),
             version: DEFAULT_MOD_VERSION.to_string(),
             api_version: DEFAULT_MOD_API_VERSION.to_string(),
+            scripting: None,
             license: None,
             homepage: None,
             enabled: true,
@@ -199,7 +214,12 @@ pub fn sanitize_mod_id(raw: &str) -> String {
     }
 }
 
-fn finalize_raw_manifest(raw: RawModManifest, fallback_dir_name: &str, disabled_marker: bool) -> ModManifest {
+fn finalize_raw_manifest(
+    raw: RawModManifest,
+    fallback_dir_name: &str,
+    disabled_marker: bool,
+    manifest_path: &Path,
+) -> Result<ModManifest, ModError> {
     let fallback_id = sanitize_mod_id(fallback_dir_name);
     let id = raw
         .id
@@ -236,6 +256,19 @@ fn finalize_raw_manifest(raw: RawModManifest, fallback_dir_name: &str, disabled_
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_MOD_VERSION.to_string());
 
+    let scripting = match raw.scripting {
+        Some(raw_lang) => {
+            let parsed = ScriptLanguage::from_manifest_name(&raw_lang).ok_or_else(|| {
+                ModError::InvalidScriptingLanguage {
+                    path: manifest_path.to_path_buf(),
+                    value: raw_lang.clone(),
+                }
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
     let mut dependencies = match raw.dependencies {
         RawDependenciesField::List(list) => list,
         RawDependenciesField::Map(map) => {
@@ -262,20 +295,21 @@ fn finalize_raw_manifest(raw: RawModManifest, fallback_dir_name: &str, disabled_
         }
     }
 
-    ModManifest {
+    Ok(ModManifest {
         id,
         title,
         description: raw.description,
         authors,
         version,
         api_version: raw.api_version,
+        scripting,
         license: raw.license,
         homepage: raw.homepage,
         enabled: raw.enabled && !disabled_marker,
         priority: raw.priority,
         dependencies,
         config: raw.config,
-    }
+    })
 }
 
 pub fn load_manifest_for_dir(mod_dir: &Path) -> Result<(ModManifest, Option<PathBuf>), ModError> {
@@ -297,7 +331,7 @@ pub fn load_manifest_for_dir(mod_dir: &Path) -> Result<(ModManifest, Option<Path
             source,
         })?;
         return Ok((
-            finalize_raw_manifest(parsed, fallback_name, disabled_marker),
+            finalize_raw_manifest(parsed, fallback_name, disabled_marker, &toml_path)?,
             Some(toml_path),
         ));
     }
@@ -315,7 +349,7 @@ pub fn load_manifest_for_dir(mod_dir: &Path) -> Result<(ModManifest, Option<Path
                     source,
                 })?;
             return Ok((
-                finalize_raw_manifest(parsed, fallback_name, disabled_marker),
+                finalize_raw_manifest(parsed, fallback_name, disabled_marker, &json_path)?,
                 Some(json_path),
             ));
         }

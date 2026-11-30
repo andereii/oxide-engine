@@ -59,7 +59,41 @@ pub fn compute_sustain_geometry(
         return hidden;
     }
 
-    let total_px = sustain_height_px(remaining_ms, strum.scroll_speed);
+    let lane_idx = note.lane.index();
+    let default_sign = if strum.is_downscroll { 1.0_f32 } else { -1.0_f32 };
+    let (start_y, total_px, sign) = if strum.scroll_velocity.is_some() {
+        let end_time_ms = note.data.time_ms + note.data.sustain_length_ms;
+        let head_time_ms = if note.hold_hit && !note.hold_dropped {
+            vis_pos_ms
+        } else if note.hold_dropped && note.hold_remaining_ms < note.data.sustain_length_ms {
+            end_time_ms - note.hold_remaining_ms
+        } else {
+            note.data.time_ms
+        };
+        let start_y = if note.hold_hit && !note.hold_dropped {
+            strum.lane_y(lane_idx) + note.y_offset
+        } else {
+            strum.note_y_at(lane_idx, head_time_ms, vis_pos_ms) + note.y_offset
+        };
+        let end_cap_y = strum.note_y_at(lane_idx, end_time_ms, vis_pos_ms) + note.y_offset;
+        let span = end_cap_y - start_y;
+        let sign = if span.abs() > 1e-4 { span.signum() } else { default_sign };
+        (start_y, span.abs(), sign)
+    } else {
+        let total_px = sustain_height_px(remaining_ms, strum.scroll_speed);
+        let start_y = if note.hold_hit && !note.hold_dropped {
+            strum.lane_y(lane_idx) + note.y_offset
+        } else if note.hold_dropped && note.hold_remaining_ms < note.data.sustain_length_ms {
+            let elapsed_held_px = sustain_height_px(
+                note.data.sustain_length_ms - note.hold_remaining_ms,
+                strum.scroll_speed,
+            );
+            strum.note_y_at(lane_idx, note.data.time_ms, vis_pos_ms) + note.y_offset + default_sign * elapsed_held_px
+        } else {
+            strum.note_y_at(lane_idx, note.data.time_ms, vis_pos_ms) + note.y_offset
+        };
+        (start_y, total_px, default_sign)
+    };
     if total_px <= 1.0 {
         return hidden;
     }
@@ -71,20 +105,6 @@ pub fn compute_sustain_geometry(
         rendered_end_px
     } else {
         total_px.min(rendered_end_px).max(1.0)
-    };
-    let sign = if strum.is_downscroll { 1.0 } else { -1.0 };
-
-    let lane_idx = note.lane.index();
-    let start_y = if note.hold_hit && !note.hold_dropped {
-        strum.lane_y(lane_idx) + note.y_offset
-    } else if note.hold_dropped && note.hold_remaining_ms < note.data.sustain_length_ms {
-        let elapsed_held_px = sustain_height_px(
-            note.data.sustain_length_ms - note.hold_remaining_ms,
-            strum.scroll_speed,
-        );
-        strum.note_y_at(lane_idx, note.data.time_ms, vis_pos_ms) + note.y_offset + sign * elapsed_held_px
-    } else {
-        strum.note_y_at(lane_idx, note.data.time_ms, vis_pos_ms) + note.y_offset
     };
 
     let body_y = start_y + sign * (body_px * 0.5);
@@ -113,6 +133,6 @@ pub fn compute_sustain_geometry(
         end_y,
         end_height_px,
         alpha,
-        flip_y: strum.is_downscroll,
+        flip_y: sign > 0.0,
     }
 }

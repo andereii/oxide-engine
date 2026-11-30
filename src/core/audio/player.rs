@@ -175,6 +175,7 @@ impl SongAudioPlayer {
         if let Some(entity) = self.mix_entity.take() {
             commands.entity(entity).despawn();
         }
+        self.tracks.clear();
         self.mix_handle = None;
         self.mix_controls = Arc::from([]);
         self.cursor_frames = Arc::new(AtomicUsize::new(0));
@@ -184,6 +185,25 @@ impl SongAudioPlayer {
         self.pending_play_from_ms = None;
         self.last_synced_vols = None;
         self.pending_decode_rx = None;
+    }
+
+    /// Despawns the mix player and removes its [`SyncedSongAudio`] asset immediately so large
+    /// decoded PCM buffers drop without waiting for unused-asset garbage collection.
+    pub fn despawn_and_unload(
+        &mut self,
+        commands: &mut Commands,
+        synced_assets: &mut Assets<SyncedSongAudio>,
+    ) {
+        if let Some(handle) = self.mix_handle.take() {
+            synced_assets.remove(&handle);
+        }
+        self.despawn_all(commands);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_mix(&mut self, entity: Entity, handle: Handle<SyncedSongAudio>) {
+        self.mix_entity = Some(entity);
+        self.mix_handle = Some(handle);
     }
 
     /// Returns `true` when all song tracks are empty or mixed into a single [`SyncedSongAudio`] entity.
@@ -289,6 +309,10 @@ impl SongAudioPlayer {
         self.mix_sample_rate = Some(res.target_rate);
         self.mix_origin_ms = res.mix_origin_ms;
         self.mix_empty = false;
+        // Release raw compressed AudioSource handles now that all stems are mixed into SyncedSongAudio.
+        for track in &mut self.tracks {
+            track.handle = Handle::default();
+        }
         true
     }
 

@@ -23,6 +23,8 @@ pub struct LaunchFlags {
     pub keybinds: Option<[KeyCode; 4]>,
     pub capture_timestamps_ms: Vec<f64>,
     pub capture_out_dir: Option<PathBuf>,
+    pub editor_bridge_port: Option<u16>,
+    pub editor_paused: bool,
     pub test_crash: bool,
     pub show_help: bool,
 }
@@ -46,6 +48,8 @@ impl Default for LaunchFlags {
             keybinds: None,
             capture_timestamps_ms: Vec::new(),
             capture_out_dir: None,
+            editor_bridge_port: None,
+            editor_paused: false,
             test_crash: false,
             show_help: false,
         }
@@ -54,7 +58,9 @@ impl Default for LaunchFlags {
 
 impl LaunchFlags {
     pub fn has_play_flags(&self) -> bool {
-        self.song_id.is_some() || !self.capture_timestamps_ms.is_empty()
+        self.song_id.is_some()
+            || !self.capture_timestamps_ms.is_empty()
+            || self.editor_bridge_port.is_some()
     }
 
     pub fn from_env_args() -> Self {
@@ -168,6 +174,17 @@ impl LaunchFlags {
                     if let Some(v) = take_value(inline_val, &mut iter) {
                         out.capture_out_dir = Some(PathBuf::from(v));
                     }
+                }
+                "--editor-bridge" => {
+                    if let Some(v) = take_value(inline_val, &mut iter)
+                        && let Ok(port) = v.parse::<u16>()
+                        && port > 0
+                    {
+                        out.editor_bridge_port = Some(port);
+                    }
+                }
+                "--editor-paused" => {
+                    out.editor_paused = parse_bool_flag(inline_val, true);
                 }
                 "--test-crash" => {
                     out.test_crash = true;
@@ -434,58 +451,3 @@ fn parse_keycode_token(token: &str) -> Result<KeyCode, String> {
         _ => Err(format!("unknown key '{token}'")),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_compact_kb_flag() {
-        let flags = LaunchFlags::parse(["--kb", "askl"]);
-        assert_eq!(
-            flags.keybinds,
-            Some([KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyK, KeyCode::KeyL])
-        );
-    }
-
-    #[test]
-    fn parses_inline_and_comma_kb_flags() {
-        let flags = LaunchFlags::parse(["--kb:DFJK"]);
-        assert_eq!(
-            flags.keybinds,
-            Some([KeyCode::KeyD, KeyCode::KeyF, KeyCode::KeyJ, KeyCode::KeyK])
-        );
-
-        let flags = LaunchFlags::parse(["--kb=lshift,z,slash,rshift"]);
-        assert_eq!(
-            flags.keybinds,
-            Some([
-                KeyCode::ShiftLeft,
-                KeyCode::KeyZ,
-                KeyCode::Slash,
-                KeyCode::ShiftRight
-            ])
-        );
-
-        let flags = LaunchFlags::parse(["--kb", "a,s,up,right"]);
-        assert_eq!(
-            flags.keybinds,
-            Some([
-                KeyCode::KeyA,
-                KeyCode::KeyS,
-                KeyCode::ArrowUp,
-                KeyCode::ArrowRight
-            ])
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_kb_flag() {
-        assert!(parse_keybinds("asd").is_err());
-        assert!(parse_keybinds("asdfg").is_err());
-        assert!(parse_keybinds("a,s,unknown,l").is_err());
-        let flags = LaunchFlags::parse(["--kb", "abc"]);
-        assert_eq!(flags.keybinds, None);
-    }
-}
-

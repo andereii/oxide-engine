@@ -3,7 +3,7 @@ mod hud_audio;
 mod input;
 mod load_pipeline;
 mod reload;
-mod script_commands;
+pub(crate) mod script_commands;
 pub(crate) mod setup;
 mod tick;
 
@@ -49,11 +49,23 @@ use super::types::{PlayStateParams, SongChart};
 #[derive(Default)]
 pub struct PlayPlugin {
     pub flags: LaunchFlags,
+    pub preferences: crate::core::preferences::UserPreferences,
 }
 
 impl PlayPlugin {
+    #[allow(dead_code)]
     pub fn with_flags(flags: LaunchFlags) -> Self {
-        Self { flags }
+        Self {
+            flags,
+            preferences: crate::core::preferences::UserPreferences::in_memory(),
+        }
+    }
+
+    pub fn with_flags_and_preferences(
+        flags: LaunchFlags,
+        preferences: crate::core::preferences::UserPreferences,
+    ) -> Self {
+        Self { flags, preferences }
     }
 }
 
@@ -144,7 +156,11 @@ impl Plugin for PlayPlugin {
     fn build(&self, app: &mut App) {
         let mods = ModRegistry::from_default_dirs();
         let mod_store = ModStore::with_root(&mods.mods_dir);
-        let script_host = ScriptHost::with_registry(mods.clone());
+        let script_host = ScriptHost::with_registry_and_preferences(
+            mods.clone(),
+            self.preferences.clone(),
+        );
+        let pref_snap = self.preferences.snapshot();
 
         let mut selection = SongSelection::default();
         if let Some(song) = &self.flags.song_id {
@@ -179,12 +195,20 @@ impl Plugin for PlayPlugin {
             practice_mode: self.flags.practice_mode,
             bot_play_mode: self.flags.bot_play_mode,
             minimal_mode: self.flags.minimal_mode,
-            downscroll: self.flags.downscroll.unwrap_or(false),
+            downscroll: pref_snap.downscroll,
+            lazer_scoring: pref_snap.lazer_scoring,
             loop_song: self.flags.loop_song,
             start_timestamp_ms: self.flags.start_timestamp_ms,
             playback_rate: self.flags.playback_rate,
             ..default()
         });
+        state.score_hud_mode = pref_snap.parsed_score_hud_mode();
+        state.player_strumline.ghost_tap_enabled = pref_snap.ghost_tap;
+        state.conductor.global_offset_ms = f64::from(pref_snap.global_offset);
+        state.camera.zoom_camera_enabled = pref_snap.zoom_camera;
+        let init_sub_cfg = pref_snap.to_subtitle_config();
+        state.subtitle_default_config = init_sub_cfg.clone();
+        state.subtitle_config = init_sub_cfg;
         if !self.flags.has_play_flags() {
             state.enter_loading_phase();
         }
@@ -240,14 +264,21 @@ impl Plugin for PlayPlugin {
                     manage_play_scene_transitions,
                     update_script_error_overlay,
                     handle_play_input,
-                    hot_reload_assets_system,
                     tick_play_state,
-                    sync_subtitles,
                     ApplyDeferred,
                 )
                     .chain()
                     .before(crate::animations::sprite::step_animations)
                     .run_if(crate::ui::in_play_scene),
+            )
+            .add_systems(
+                Update,
+                (hot_reload_assets_system, sync_subtitles)
+                    .chain()
+                    .after(tick_play_state)
+                    .before(crate::animations::sprite::step_animations)
+                    .run_if(crate::ui::in_play_scene)
+                    .run_if(play_not_paused),
             )
             .add_systems(
                 Update,
@@ -266,14 +297,42 @@ impl Plugin for PlayPlugin {
                 )
                     .chain()
                     .after(crate::animations::sprite::step_animations)
-                    .run_if(crate::ui::in_play_scene),
+                    .run_if(crate::ui::in_play_scene)
+                    .run_if(play_not_paused),
+            )
+            .add_systems(
+                Update,
+                (
+                    sync_pause_power_mode,
+                    sync_preferences_runtime_system,
+                    sync_lua_gc_debug_metrics_system,
+                    super::hud::subtitles::cleanup_subtitles_when_exited
+                        .run_if(not(crate::ui::in_play_scene)),
+                    cleanup_play_runtime_when_exited.run_if(not(crate::ui::in_play_scene)),
+                ),
             )
             .add_systems(
                 PostUpdate,
                 apply_composite_affine_transforms
                     .after(TransformSystems::Propagate)
-                    .run_if(crate::ui::in_play_scene),
+                    .run_if(crate::ui::in_play_scene)
+                    .run_if(play_not_paused),
             );
+
+        if let Some(port) = self.flags.editor_bridge_port {
+            match super::editor_bridge::EditorBridgeResource::start(port, self.flags.editor_paused) {
+                Ok(bridge) => {
+                    app.insert_resource(bridge).add_systems(
+                        Update,
+                        super::editor_bridge::tick_editor_bridge_system
+                            .run_if(crate::ui::in_play_scene),
+                    );
+                }
+                Err(err) => {
+                    error!("[EditorBridge] {err}");
+                }
+            }
+        }
 
         if let Some(capture_state) = ParityCaptureState::from_flags(&self.flags) {
             app.insert_resource(capture_state)
@@ -288,6 +347,7 @@ fn manage_play_scene_transitions(
     keys: Res<ButtonInput<KeyCode>>,
     controls: Res<Controls>,
     mut app_scene: ResMut<crate::ui::AppScene>,
+    mut shared_menu: Option<ResMut<crate::ui::menu_shared::MenuSharedState>>,
     mut state: ResMut<PlayState>,
     mut playlist: ResMut<PlayStatePlaylist>,
     mut selection: ResMut<SongSelection>,
@@ -332,6 +392,10 @@ fn manage_play_scene_transitions(
         state.player_strumline.is_downscroll = app_scene.options.downscroll;
         state.opponent_strumline.is_downscroll = app_scene.options.downscroll;
         state.player_strumline.ghost_tap_enabled = app_scene.options.ghost_tap;
+        state.lazer_scoring = app_scene.options.lazer_scoring;
+        state.score_hud_mode = app_scene.options.score_hud_mode;
+        state.conductor.global_offset_ms = f64::from(app_scene.options.global_offset);
+        state.camera.zoom_camera_enabled = app_scene.options.zoom_camera;
         let sub_cfg = app_scene.options.to_subtitle_config();
         state.subtitle_default_config = sub_cfg.clone();
         state.subtitle_config = sub_cfg;
@@ -351,7 +415,14 @@ fn manage_play_scene_transitions(
             &mut loading_screen,
             &mut load_pipeline,
         );
+        if let Some(ref mut shared) = shared_menu {
+            shared.request_heap_trim();
+        }
         state.player_strumline.ghost_tap_enabled = app_scene.options.ghost_tap;
+        state.lazer_scoring = app_scene.options.lazer_scoring;
+        state.score_hud_mode = app_scene.options.score_hud_mode;
+        state.conductor.global_offset_ms = f64::from(app_scene.options.global_offset);
+        state.camera.zoom_camera_enabled = app_scene.options.zoom_camera;
         let sub_cfg = app_scene.options.to_subtitle_config();
         state.subtitle_default_config = sub_cfg.clone();
         state.subtitle_config = sub_cfg;
@@ -423,11 +494,31 @@ fn manage_play_scene_transitions(
         for ent in &reload_cleanup {
             commands.entity(ent).despawn();
         }
-        audio_res.audio.despawn_all(&mut commands);
+        audio_res
+            .audio
+            .despawn_and_unload(&mut commands, &mut audio_res.synced_songs);
         audio_res.sfx.preloaded_sounds.clear();
-        hud_texts.dialogue.queue_cleanup();
-        hud_texts.video.queue_cleanup();
+        audio_res.sfx.miss_sounds.clear();
+        audio_res.sfx_cache.clear(&mut audio_res.pcm_sfx);
+        *audio_res.sync = AudioSyncState::default();
+        hud_texts.preloaded_icons.0.clear();
+        hud_texts.pending_reload.request = None;
+        hud_texts.pending_seek.0 = None;
+        if let Some(tr) = scripts.preload.as_deref_mut() {
+            tr.clear();
+        }
+        load_pipeline.clear();
+        *playlist = PlayStatePlaylist::default();
+        *selection = SongSelection::default();
+        commands.remove_resource::<super::stage::StageResource>();
+        commands.remove_resource::<super::characters::CharactersResource>();
+        commands.remove_resource::<super::notes::render::NoteskinAssets>();
+        commands.remove_resource::<super::hud::countdown::CountdownAssets>();
+        commands.remove_resource::<super::hud::popups::PopupAssets>();
+        hud_texts.dialogue.cleanup_now(&mut commands);
+        hud_texts.video.cleanup_now(&mut commands);
         loading_screen.hide();
+        *state = PlayState::new(PlayStateParams::default());
         state.enter_loading_phase();
         for mut cam in &mut hud_cam_q {
             cam.is_active = false;
@@ -439,7 +530,161 @@ fn manage_play_scene_transitions(
                 ortho.scale = 1.0;
             }
         }
+        if let Some(ref mut shared) = shared_menu {
+            shared.request_heap_trim();
+        }
         app_scene.current = crate::ui::ActiveScene::MainMenu;
+    }
+}
+
+fn cleanup_play_runtime_when_exited(
+    mut stage_sync: ResMut<StageSyncState>,
+    mut char_sync: ResMut<CharacterSyncState>,
+    mut hmr: ResMut<HotReloadState>,
+) {
+    if stage_sync.last_step.is_some() {
+        *stage_sync = StageSyncState::default();
+    }
+    if char_sync.last_step.is_some() || char_sync.last_song_pos_ms.is_some() {
+        *char_sync = CharacterSyncState::default();
+    }
+    hmr.clear();
+}
+
+pub(crate) fn play_not_paused(state: Res<PlayState>) -> bool {
+    !matches!(state.phase, super::types::PlayPhase::Paused(_))
+}
+
+#[derive(Default)]
+struct PausePowerState {
+    in_low_power: bool,
+    saved_modes: Option<(bevy::winit::UpdateMode, bevy::winit::UpdateMode)>,
+}
+
+/// Freezes offscreen `CompositeRtCamera` passes and switches `WinitSettings` to reactive
+/// low-power (~30 FPS focused / ~4 FPS unfocused, instant wakeup on input) while paused,
+/// matching Funkin's low idle CPU usage during pause.
+fn sync_pause_power_mode(
+    app_scene: Res<crate::ui::AppScene>,
+    state: Res<PlayState>,
+    mut winit_settings: Option<ResMut<bevy::winit::WinitSettings>>,
+    mut rt_cams: Query<&mut Camera, With<super::characters::behavior::CompositeRtCamera>>,
+    mut power: Local<PausePowerState>,
+) {
+    let want_low_power = app_scene.current == crate::ui::ActiveScene::Play
+        && matches!(state.phase, super::types::PlayPhase::Paused(_));
+    if want_low_power == power.in_low_power {
+        return;
+    }
+    power.in_low_power = want_low_power;
+
+    for mut cam in &mut rt_cams {
+        cam.is_active = !want_low_power;
+    }
+    if let Some(ref mut ws) = winit_settings {
+        if want_low_power {
+            if power.saved_modes.is_none() {
+                power.saved_modes = Some((ws.focused_mode, ws.unfocused_mode));
+            }
+            ws.focused_mode =
+                bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_millis(33));
+            ws.unfocused_mode =
+                bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_millis(250));
+        } else if let Some((focused, unfocused)) = power.saved_modes.take() {
+            ws.focused_mode = focused;
+            ws.unfocused_mode = unfocused;
+        }
+    }
+}
+
+/// Propagates live `UserPreferences` changes (from Options UI or mod scripts) into Bevy runtime
+/// resources (`DebugDisplayConfig`, `Window::present_mode`, `AppScene`, and `PlayState`).
+fn sync_preferences_runtime_system(
+    prefs: Option<Res<crate::core::preferences::UserPreferences>>,
+    mut debug_cfg: Option<ResMut<oxin_app::DebugDisplayConfig>>,
+    mut app_scene: Option<ResMut<crate::ui::AppScene>>,
+    mut play_state: Option<ResMut<PlayState>>,
+    mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
+    mut last_rev: Local<u64>,
+) {
+    let Some(prefs) = prefs else {
+        return;
+    };
+    let rev = prefs.revision();
+    if rev == *last_rev {
+        return;
+    }
+    *last_rev = rev;
+
+    let snap = prefs.snapshot();
+    if let Some(ref mut cfg) = debug_cfg {
+        let next = snap.debug_display_config();
+        if **cfg != next {
+            **cfg = next;
+        }
+    }
+    let target_present = snap.vsync_mode.to_present_mode();
+    for mut win in &mut windows {
+        if win.present_mode != target_present {
+            win.present_mode = target_present;
+        }
+    }
+    if let Some(ref mut scene) = app_scene {
+        scene.options.downscroll = snap.downscroll;
+        scene.options.ghost_tap = snap.ghost_tap;
+        scene.options.lazer_scoring = snap.lazer_scoring;
+        scene.options.score_hud_mode = snap.parsed_score_hud_mode();
+        scene.options.global_offset = snap.global_offset;
+        scene.options.zoom_camera = snap.zoom_camera;
+        scene.options.no_shaders = snap.no_shaders;
+        scene.options.subtitle_template = snap.parsed_subtitle_template();
+        scene.options.subtitle_highlight = snap.parsed_subtitle_highlight();
+        scene.options.subtitle_idle_preset = snap.subtitle_idle_preset;
+    }
+    if let Some(ref mut st) = play_state {
+        st.player_strumline.is_downscroll = snap.downscroll;
+        st.opponent_strumline.is_downscroll = snap.downscroll;
+        st.player_strumline.ghost_tap_enabled = snap.ghost_tap;
+        st.lazer_scoring = snap.lazer_scoring;
+        st.score_hud_mode = snap.parsed_score_hud_mode();
+        st.conductor.global_offset_ms = f64::from(snap.global_offset);
+        st.camera.zoom_camera_enabled = snap.zoom_camera;
+        let next_sub = snap.to_subtitle_config();
+        st.subtitle_default_config = next_sub.clone();
+        st.subtitle_config.template = next_sub.template;
+        st.subtitle_config.highlight_mode = next_sub.highlight_mode;
+        st.subtitle_config.idle_text = next_sub.idle_text;
+        if !snap.subtitles {
+            st.subtitle_config.active_color[3] = 0.0;
+            st.subtitle_config.inactive_color[3] = 0.0;
+        } else if st.subtitle_config.active_color[3] == 0.0 {
+            st.subtitle_config.active_color[3] = next_sub.active_color[3];
+            st.subtitle_config.inactive_color[3] = next_sub.inactive_color[3];
+        }
+    }
+}
+
+/// Samples live Lua GC heap usage into the built-in debug overlay whenever Lua / Lua GC is active.
+/// Polls on a 0.25s cadence (or immediately when `ScriptHost` changes) to avoid per-frame lock work.
+fn sync_lua_gc_debug_metrics_system(
+    time: Res<bevy::time::Time<bevy::time::Real>>,
+    script_host: Res<ScriptHost>,
+    metrics: Option<ResMut<oxin_app::DebugDisplayMetrics>>,
+    mut elapsed_s: Local<f64>,
+) {
+    let Some(mut metrics) = metrics else {
+        return;
+    };
+    const REFRESH_INTERVAL_S: f64 = 0.25;
+    *elapsed_s += time.delta_secs_f64();
+    if !script_host.is_changed() && *elapsed_s < REFRESH_INTERVAL_S {
+        return;
+    }
+    *elapsed_s = 0.0;
+
+    let next = script_host.lua_gc_memory_bytes();
+    if metrics.lua_gc_bytes != next {
+        metrics.lua_gc_bytes = next;
     }
 }
 

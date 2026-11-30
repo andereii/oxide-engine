@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use bevy::prelude::Resource;
 use oxin_app::{resolve_assets_dir, resolve_mods_dir};
 
+use crate::scripting::value::ScriptLanguage;
 use crate::utils::constants::MOD_ASSET_SOURCE_ID;
 
 use super::loader::{
@@ -135,7 +136,12 @@ impl ModRegistry {
                 continue;
             }
 
-            let scripts = discover_mod_scripts(&mod_dir, &manifest.id, manifest.priority, exts);
+            let raw_scripts = discover_mod_scripts(&mod_dir, &manifest.id, manifest.priority, exts);
+            let scripts = filter_mod_scripts_by_manifest_language(
+                &manifest,
+                raw_scripts,
+                &mut self.load_warnings,
+            );
             discovered.push(LoadedMod {
                 manifest,
                 root: mod_dir,
@@ -650,6 +656,112 @@ impl ModRegistry {
     pub fn active_mod_ids(&self) -> Vec<&str> {
         self.mods.iter().map(|m| m.manifest.id.as_str()).collect()
     }
+
+    /// Identifies the owning mod id (or `"assets"` for base assets) and normalized relative path
+    /// for a resolved on-disk file path.
+    pub fn mod_id_and_rel_for_path(&self, candidate: &Path) -> (String, String) {
+        for loaded_mod in self.mods.iter().rev() {
+            if let Ok(rel) = candidate.strip_prefix(&loaded_mod.root) {
+                return (
+                    loaded_mod.manifest.id.clone(),
+                    rel.to_string_lossy().replace('\\', "/"),
+                );
+            }
+        }
+        if let Ok(canon_cand) = candidate.canonicalize() {
+            for loaded_mod in self.mods.iter().rev() {
+                if let Ok(canon_root) = loaded_mod.root.canonicalize()
+                    && let Ok(rel) = canon_cand.strip_prefix(&canon_root)
+                {
+                    return (
+                        loaded_mod.manifest.id.clone(),
+                        rel.to_string_lossy().replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        let rel = candidate
+            .strip_prefix(&self.assets_dir)
+            .unwrap_or(candidate)
+            .to_string_lossy()
+            .replace('\\', "/");
+        ("assets".to_string(), rel)
+    }
+
+    /// Returns `Some(manifest.scripting.as_ref())` if `mod_id` is a loaded external mod,
+    /// or `None` for base `"assets"` / unregistered ids.
+    pub fn declared_scripting_language(&self, mod_id: &str) -> Option<Option<&ScriptLanguage>> {
+        self.mods
+            .iter()
+            .find(|m| m.manifest.id == mod_id)
+            .map(|m| m.manifest.scripting.as_ref())
+    }
+
+    /// Validates whether `mod_id` is allowed to load a script with extension `ext` according
+    /// to its manifest's `scripting` declaration. Cross-scripting and undeclared mod scripts
+    /// are rejected.
+    pub fn mod_allows_script_extension(&self, mod_id: &str, ext: &str) -> Result<(), String> {
+        let Some(declared_opt) = self.declared_scripting_language(mod_id) else {
+            return Ok(());
+        };
+        let Some(found_lang) = ScriptLanguage::from_extension(ext) else {
+            return Err(format!(
+                "mod '{mod_id}' cannot load script with empty/unknown extension '.{ext}'"
+            ));
+        };
+        match declared_opt {
+            Some(declared) if declared == &found_lang => Ok(()),
+            Some(declared) => Err(format!(
+                "mod '{mod_id}' declares scripting = '{declared}' and cannot cross-script with '{found_lang}'"
+            )),
+            None => Err(format!(
+                "mod '{mod_id}' must declare `scripting = \"{found_lang}\"` in its manifest before loading scripts"
+            )),
+        }
+    }
+}
+
+fn filter_mod_scripts_by_manifest_language(
+    manifest: &ModManifest,
+    raw_scripts: Vec<DiscoveredScript>,
+    warnings: &mut Vec<String>,
+) -> Vec<DiscoveredScript> {
+    if raw_scripts.is_empty() {
+        return raw_scripts;
+    }
+    let Some(declared) = &manifest.scripting else {
+        let mut found_langs: Vec<String> = raw_scripts
+            .iter()
+            .filter_map(|s| ScriptLanguage::from_extension(&s.extension))
+            .map(|lang| lang.id().to_string())
+            .collect();
+        found_langs.sort();
+        found_langs.dedup();
+        warnings.push(format!(
+            "mod '{}' contains scripts ({}) but does not declare `scripting = \"...\"` in its manifest; skipping {} script(s)",
+            manifest.id,
+            found_langs.join(", "),
+            raw_scripts.len()
+        ));
+        return Vec::new();
+    };
+
+    let mut allowed = Vec::with_capacity(raw_scripts.len());
+    for script in raw_scripts {
+        let found = ScriptLanguage::from_extension(&script.extension);
+        if found.as_ref() == Some(declared) {
+            allowed.push(script);
+        } else {
+            let found_label = found
+                .as_ref()
+                .map_or(script.extension.as_str(), ScriptLanguage::id);
+            warnings.push(format!(
+                "mod '{}' declares scripting = '{}' and cannot cross-script with '{}' ({}); script skipped",
+                manifest.id, declared, found_label, script.rel_path
+            ));
+        }
+    }
+    allowed
 }
 
 const SCRIPT_IO_TEXT_CAP: usize = 64;
@@ -778,28 +890,5 @@ impl ScriptIoMemo {
             return;
         }
         inner.listings.insert(key, names);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repeated_script_read_does_not_hit_disk_again_until_cleared() {
-        let dir = std::env::temp_dir().join(format!("oxide-vfs-memo-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("note.txt");
-        fs::write(&file, "hello").unwrap();
-
-        let reg = ModRegistry::discover(dir.clone(), dir.join("mods-missing"));
-        assert_eq!(reg.read_to_string("note.txt").unwrap(), "hello");
-        fs::remove_file(&file).unwrap();
-        assert_eq!(reg.read_to_string("note.txt").unwrap(), "hello");
-        reg.clear_script_io_memo();
-        assert!(reg.read_to_string("note.txt").is_err());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

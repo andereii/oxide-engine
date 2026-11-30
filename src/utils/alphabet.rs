@@ -10,7 +10,7 @@ use crate::animations::{AnimationController, SparrowAtlas};
 use crate::mods::ModRegistry;
 use crate::utils::ecs::set_atlas_index;
 
-const SPACE_ADVANCE_PX: f32 = 40.0;
+pub(crate) const SPACE_ADVANCE_PX: f32 = 40.0;
 const GLYPH_FPS: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,6 +66,7 @@ impl AtlasFontData {
         let cased = self.restrict_case(text);
         let mut max_w: f32 = 0.0;
         let mut x: f32 = 0.0;
+        let mut buf = [0u8; 4];
         for ch in cased.chars() {
             match ch {
                 ' ' => x += SPACE_ADVANCE_PX,
@@ -74,7 +75,7 @@ impl AtlasFontData {
                     x = 0.0;
                 }
                 _ => {
-                    let prefix = char_anim_prefix(ch);
+                    let prefix = resolve_char_prefix(ch, &mut buf);
                     if let Some(glyph) = self.glyphs.get(prefix) {
                         x += glyph.width;
                     }

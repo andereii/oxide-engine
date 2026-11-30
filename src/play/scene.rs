@@ -12,7 +12,7 @@ use crate::utils::easing::EaseKind;
 
 const HUD_FADE_DURATION_S: f64 = 0.5;
 
-use super::hud::judgement::Tallies;
+use super::hud::judgement::{LazerScoreState, Tallies};
 use super::hud::popups::PopupEvent;
 use super::hud::subtitles::{
     SubtitleConfig, SubtitleConfigPatch, SubtitleCue, parse_subtitles_auto,
@@ -60,6 +60,9 @@ pub struct PlayState {
     pub health_lerp: f64,
     pub song_score: f64,
     pub tallies: Tallies,
+    pub lazer_scoring: bool,
+    pub score_hud_mode: crate::core::preferences::ScoreHudMode,
+    pub lazer_score: LazerScoreState,
     pub start_timestamp_ms: f64,
     pub playback_rate: f64,
     pub instrumental_volume: f64,
@@ -130,6 +133,7 @@ pub struct PlayState {
     pub script_ctrls_up: Vec<String>,
     pub status_message: String,
     pub last_hud_key: (i64, u32, u32, i32),
+    pub last_score_hud_mode: crate::core::preferences::ScoreHudMode,
     pub last_raw_audio_ms: Option<f64>,
     pub audio_finished: bool,
     pub song_end_canceled: bool,
@@ -197,6 +201,9 @@ impl PlayState {
             health_lerp: HEALTH_STARTING,
             song_score: 0.0,
             tallies: Tallies::default(),
+            lazer_scoring: params.lazer_scoring,
+            score_hud_mode: crate::core::preferences::ScoreHudMode::VSlice,
+            lazer_score: LazerScoreState::default(),
             start_timestamp_ms: params.start_timestamp_ms,
             playback_rate: params.playback_rate,
             instrumental_volume: 1.0,
@@ -267,6 +274,7 @@ impl PlayState {
             script_ctrls_up: Vec::new(),
             status_message: String::new(),
             last_hud_key: (i64::MIN, u32::MAX, u32::MAX, i32::MIN),
+            last_score_hud_mode: crate::core::preferences::ScoreHudMode::VSlice,
             last_raw_audio_ms: None,
             audio_finished: false,
             song_end_canceled: false,
@@ -485,6 +493,7 @@ impl PlayState {
         self.health_lerp = HEALTH_STARTING;
         self.song_score = 0.0;
         self.tallies = Tallies::default();
+        self.lazer_score = LazerScoreState::default();
         self.input_press_queue.clear();
         self.input_release_queue.clear();
         self.pending_popups.clear();
@@ -633,7 +642,7 @@ impl PlayState {
         self.reset_subtitle_playback_state();
     }
 
-    fn update_subtitles(&mut self, elapsed_s: f64) {
+    pub(crate) fn update_subtitles(&mut self, elapsed_s: f64) {
         const CLOCK_JITTER_GUARD_MS: f64 = 80.0;
 
         let dt = elapsed_s.max(0.0);
@@ -824,11 +833,25 @@ impl PlayState {
                 self.last_song_end_popped = Some((String::new(), delta));
             }
         }
-        self.status_message = format!(
-            "Song Complete! Score: {} | Sick: {} Good: {} Bad: {} Shit: {} Miss: {}",
-            self.song_score.round() as i64, self.tallies.sick, self.tallies.good,
-            self.tallies.bad, self.tallies.shit, self.tallies.missed
-        );
+        self.status_message = if self.lazer_scoring {
+            format!(
+                "Song Complete! Score: {} ({:.2}%) | Perfect: {} Great: {} Good: {} Ok: {} Meh: {} Miss: {}",
+                self.song_score.round() as i64,
+                self.lazer_score.accuracy_percent(),
+                self.lazer_score.perfect,
+                self.lazer_score.great,
+                self.lazer_score.good,
+                self.lazer_score.ok,
+                self.lazer_score.meh,
+                self.lazer_score.miss
+            )
+        } else {
+            format!(
+                "Song Complete! Score: {} | Sick: {} Good: {} Bad: {} Shit: {} Miss: {}",
+                self.song_score.round() as i64, self.tallies.sick, self.tallies.good,
+                self.tallies.bad, self.tallies.shit, self.tallies.missed
+            )
+        };
         self.pending_hooks.push((
             HookKind::SongEnd,
             ScriptEvent::new(HookKind::SongEnd)
@@ -864,233 +887,5 @@ impl PlayState {
                 ));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::play::types::PlayStateParams;
-    use crate::utils::easing::EaseKind;
-
-    use super::PlayState;
-
-    #[test]
-    fn hud_visible_fades_out_during_play_but_snaps_on_initial_cutscene() {
-        let mut state = PlayState::new(PlayStateParams::default());
-        assert!((state.hud_alpha - 1.0).abs() < 1e-5);
-
-        // Simulated `onCountdownStart` cutscene setup hides immediately via explicit cutscene state.
-        state.is_in_cutscene = true;
-        state.countdown_paused = true;
-        state.set_hud_visible(false, false);
-        assert!(!state.hud_visible);
-        assert!((state.hud_alpha - 0.0).abs() < 1e-5);
-        assert!(state.hud_alpha_tween.is_none());
-
-        // Revealing after cutscene fades in smoothly, then hiding during gameplay fades out smoothly.
-        state.is_in_cutscene = false;
-        state.countdown_paused = false;
-        state.set_hud_visible(true, false);
-        assert!(state.hud_visible);
-        assert!(state.hud_alpha_tween.is_some());
-        state.advance_tweens(1.0);
-        assert!((state.hud_alpha - 1.0).abs() < 1e-5);
-
-        state.start_song();
-        state.set_hud_visible(false, false);
-        assert!(!state.hud_visible);
-        assert!(state.hud_alpha_tween.is_some());
-        state.advance_tweens(0.25);
-        assert!(state.hud_alpha > 0.01 && state.hud_alpha < 0.99);
-        state.advance_tweens(0.3);
-        assert!((state.hud_alpha - 0.0).abs() < 1e-5);
-        assert!(state.hud_alpha_tween.is_none());
-    }
-
-    #[test]
-    fn hud_visible_does_not_snap_during_normal_countdown_without_cutscene() {
-        let mut state = PlayState::new(PlayStateParams::default());
-        assert!(
-            state.starting_song
-                && state.is_in_countdown
-                && state.countdown_ticks_remaining == 4
-        );
-        state.set_hud_visible(false, false);
-        assert!(!state.hud_visible);
-        assert!(state.hud_alpha_tween.is_some());
-        assert!((state.hud_alpha - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn fade_hud_supports_partial_alpha_and_instant_snap() {
-        let mut state = PlayState::new(PlayStateParams::default());
-        state.fade_hud(0.4, 1.0, Some(EaseKind::Linear));
-        assert!(state.hud_visible);
-        assert!(state.hud_alpha_tween.is_some());
-        state.advance_tweens(0.5);
-        assert!((state.hud_alpha - 0.7).abs() < 1e-4);
-        state.advance_tweens(0.5);
-        assert!((state.hud_alpha - 0.4).abs() < 1e-5);
-        assert!(state.hud_alpha_tween.is_none());
-
-        state.fade_hud(0.0, 0.5, None);
-        assert!(!state.hud_visible);
-        assert!((state.hud_alpha - 0.0).abs() < 1e-5);
-        assert!(state.hud_alpha_tween.is_none());
-
-        state.fade_hud(1.0, 0.0, Some(EaseKind::QuadOut));
-        assert!(state.hud_visible);
-        assert!((state.hud_alpha - 1.0).abs() < 1e-5);
-        assert!(state.hud_alpha_tween.is_none());
-    }
-
-    #[test]
-    fn start_countdown_retriggers_strumline_fade_in_after_cutscene() {
-        let mut state = PlayState::new(PlayStateParams::default());
-        // Simulate a 4s cutscene elapsing while HUD was hidden, finishing initial fade-in tweens.
-        state.countdown_paused = true;
-        for _ in 0..8 {
-            state.player_strumline.update_notes(0.5, 0.0, 0.0);
-            state.opponent_strumline.update_notes(0.5, 0.0, 0.0);
-        }
-        assert!((state.player_strumline.receptors[0].alpha - 1.0).abs() < 1e-5);
-
-        state.start_countdown();
-        for lane in 0..state.player_strumline.receptors.len() {
-            assert!((state.player_strumline.receptors[lane].alpha - 0.0).abs() < 1e-5);
-            assert!((state.player_strumline.receptors[lane].y_offset - (-10.0)).abs() < 1e-5);
-            assert!((state.opponent_strumline.receptors[lane].alpha - 0.0).abs() < 1e-5);
-        }
-    }
-
-    #[test]
-    fn song_subtitles_sync_to_conductor_position() {
-        let mut state = PlayState::new(PlayStateParams::default());
-        state.load_song_subtitles(vec![super::super::hud::subtitles::SubtitleCue {
-            start_ms: 18_000.0,
-            end_ms: 19_200.0,
-            text: "That's how you do it!".to_string(),
-            segments: Vec::new(),
-            sub_lines: Vec::new(),
-        }]);
-        state.conductor.update(18_500.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_text, "That's how you do it!");
-        assert_eq!(state.subtitle_active_index, Some(0));
-
-        state.conductor.update(19_500.0);
-        state.update_subtitles(0.016);
-        assert!(state.subtitle_text.is_empty());
-        assert_eq!(state.subtitle_active_index, None);
-    }
-
-    #[test]
-    fn idle_text_shows_between_bars_after_gap_threshold() {
-        let mut state = PlayState::new(PlayStateParams::default());
-        state.subtitle_config.idle_text = "...".to_string();
-        state.subtitle_config.gap_threshold_ms = 500.0;
-        state.load_song_subtitles(vec![
-            super::super::hud::subtitles::SubtitleCue {
-                start_ms: 1_000.0,
-                end_ms: 2_000.0,
-                text: "Bar one".to_string(),
-                segments: Vec::new(),
-                sub_lines: Vec::new(),
-            },
-            super::super::hud::subtitles::SubtitleCue {
-                start_ms: 5_000.0,
-                end_ms: 6_000.0,
-                text: "Bar two".to_string(),
-                segments: Vec::new(),
-                sub_lines: Vec::new(),
-            },
-        ]);
-
-        state.conductor.update(1_500.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_text, "Bar one");
-
-        // 200ms after bar one ended (< 500ms threshold): nothing shown
-        state.conductor.update(2_200.0);
-        state.update_subtitles(0.016);
-        assert!(state.subtitle_text.is_empty());
-
-        // 600ms after bar one ended (>= 500ms threshold): idle placeholder shown
-        state.conductor.update(2_600.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_text, "...");
-        assert_eq!(state.subtitle_prev_index, Some(0));
-        assert_eq!(state.subtitle_next_index, Some(1));
-    }
-
-    #[test]
-    fn gap_recovery_micro_gap_bridge_and_jitter_guard_prevent_flicker() {
-        let mut state = PlayState::new(PlayStateParams::default());
-        state.subtitle_config.idle_text = "...".to_string();
-        state.subtitle_config.gap_threshold_ms = 650.0;
-        state.load_song_subtitles(vec![
-            super::super::hud::subtitles::SubtitleCue {
-                start_ms: 1_000.0,
-                end_ms: 2_000.0,
-                text: "Bar zero".to_string(),
-                segments: Vec::new(),
-                sub_lines: Vec::new(),
-            },
-            // 300ms breath gap (< 650ms threshold) -> stays unified so prev & next scroll together
-            super::super::hud::subtitles::SubtitleCue {
-                start_ms: 2_300.0,
-                end_ms: 3_000.0,
-                text: "Bar one".to_string(),
-                segments: Vec::new(),
-                sub_lines: Vec::new(),
-            },
-            // 2000ms real gap (>= 650ms) -> clears cleanly into None, then enters smoothly
-            super::super::hud::subtitles::SubtitleCue {
-                start_ms: 5_000.0,
-                end_ms: 6_000.0,
-                text: "Bar two".to_string(),
-                segments: Vec::new(),
-                sub_lines: Vec::new(),
-            },
-        ]);
-
-        state.conductor.update(1_500.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_active_index, Some(0));
-
-        // 300ms breath gap at 2150ms: holds Bar zero smoothly so both lines scroll together at 2300ms
-        state.conductor.update(2_150.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_active_index, Some(0));
-        assert_eq!(state.subtitle_text, "Bar zero");
-
-        // Advance directly to Bar one -> single synchronized scroll
-        state.conductor.update(2_310.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_active_index, Some(1));
-        assert!(state.subtitle_prev_was_active);
-        assert!(state.subtitle_active_was_next);
-
-        // Small backward jitter (15ms) across 2300ms boundary must NOT flip back to Bar zero
-        state.conductor.update(2_295.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_active_index, Some(1));
-
-        // Real silence gap at 3700ms: enters None, prev becomes Bar one sliding up
-        state.conductor.update(3_700.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_active_index, None);
-        assert_eq!(state.subtitle_prev_index, Some(1));
-        assert!(state.subtitle_prev_was_active);
-        assert_eq!(state.subtitle_text, "...");
-
-        // Leaving gap into Bar two: prev (Bar one) is already resting above, must NOT flash active or duplicate into exiting
-        state.conductor.update(5_010.0);
-        state.update_subtitles(0.016);
-        assert_eq!(state.subtitle_active_index, Some(2));
-        assert_eq!(state.subtitle_prev_index, Some(1));
-        assert_eq!(state.subtitle_exiting_index, None);
-        assert!(!state.subtitle_prev_was_active);
-        assert!(state.subtitle_active_was_next);
     }
 }

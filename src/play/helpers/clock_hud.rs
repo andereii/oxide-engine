@@ -1,3 +1,4 @@
+use crate::core::preferences::ScoreHudMode;
 use crate::scripting::{HookKind, ScriptEvent};
 use crate::utils::conductor::ConductorUpdate;
 use crate::utils::constants::{
@@ -66,7 +67,8 @@ impl PlayState {
 
 
     pub fn step_hit(&mut self) {
-        if self.camera.hud_zoom < MAX_RELATIVE_CAM_ZOOM * self.camera.default_hud_zoom
+        if self.camera.zoom_camera_enabled
+            && self.camera.hud_zoom < MAX_RELATIVE_CAM_ZOOM * self.camera.default_hud_zoom
             && self.camera.zoom_rate > 0.0
         {
             let step_period = (self.camera.zoom_rate * f64::from(STEPS_PER_BEAT)).round() as i32;
@@ -137,9 +139,45 @@ impl PlayState {
             return;
         }
         let score = self.song_score.round() as i64;
-        let key = (score, 0, 0, 0);
-        if self.last_hud_key == key { return; }
+        let acc = if self.lazer_scoring {
+            self.lazer_score.accuracy_percent()
+        } else {
+            self.tallies.accuracy_percent()
+        };
+        let rank = self.tallies.clear_rank();
+        let acc_bp = (acc * 100.0).round() as i32;
+        let key = match self.score_hud_mode {
+            ScoreHudMode::VSlice => (score, 0, 0, 0),
+            ScoreHudMode::Important => (score, 0, 0, acc_bp),
+            ScoreHudMode::Detailed => (score, self.tallies.combo_breaks, rank as u32, acc_bp),
+        };
+        if self.last_hud_key == key && self.last_score_hud_mode == self.score_hud_mode {
+            return;
+        }
         self.last_hud_key = key;
-        self.score_text = format!("Score: {score}");
+        self.last_score_hud_mode = self.score_hud_mode;
+        self.score_text = format_score_line(
+            self.score_hud_mode,
+            score,
+            acc,
+            self.tallies.combo_breaks,
+            rank.label(),
+        );
+    }
+}
+
+pub(crate) fn format_score_line(
+    mode: ScoreHudMode,
+    score: i64,
+    acc: f64,
+    combo_breaks: u32,
+    rank: &str,
+) -> String {
+    match mode {
+        ScoreHudMode::VSlice => format!("Score: {score}"),
+        ScoreHudMode::Important => format!("Score: {score} | {acc:.2}%"),
+        ScoreHudMode::Detailed => {
+            format!("Score: {score} | {acc:.2}% | Breaks: {combo_breaks} | {rank}")
+        }
     }
 }

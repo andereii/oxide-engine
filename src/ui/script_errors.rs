@@ -162,19 +162,3 @@ pub(crate) fn update_script_error_overlay(
         **label = text.clone();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlay_style_is_orange_mono_11() {
-        assert_eq!(SCRIPT_ERROR_FONT_SIZE, 11.0);
-        assert!(SCRIPT_ERROR_FONT_PATH.ends_with("Inconsolata Regular.ttf"));
-        assert!(SCRIPT_ERROR_RGB[0] > 0.9);
-        assert!(SCRIPT_ERROR_RGB[1] > 0.4 && SCRIPT_ERROR_RGB[1] < 0.7);
-        assert!(SCRIPT_ERROR_RGB[2] < 0.05);
-        assert!(SCRIPT_ERROR_HINT.contains("Backspace"));
-        assert!(SCRIPT_ERROR_HINT.contains("Shift+S"));
-    }
-}

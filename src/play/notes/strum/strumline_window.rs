@@ -1,5 +1,6 @@
 use crate::utils::constants::{
-    GHOST_TAP_DELAY_S, HIT_WINDOW_MS, KEY_COUNT, SCREEN_HEIGHT, VWOOSH_DURATION_S,
+    GHOST_TAP_DELAY_S, HIT_WINDOW_MS, KEY_COUNT, LAZER_TAIL_MEH_WINDOW_MS, SCREEN_HEIGHT,
+    VWOOSH_DURATION_S,
 };
 use crate::utils::easing::EaseKind;
 
@@ -111,10 +112,7 @@ impl Strumline {
 
     pub fn update_notes(&mut self, elapsed_s: f64, song_pos_ms: f64, start_timestamp_ms: f64) {
         self.song_position_ms = song_pos_ms;
-        self.visual_song_position = match &self.scroll_velocity {
-            Some(sv) => sv.resolve_visual_song_position(song_pos_ms, self.scroll_speed, &mut self.lag_state),
-            None => song_pos_ms,
-        };
+        self.visual_song_position = song_pos_ms;
 
         if !self.has_notes_on_screen() {
             self.ghost_tap_timer = (self.ghost_tap_timer - elapsed_s).max(0.0);
@@ -158,7 +156,13 @@ impl Strumline {
 
     fn advance_spawn_window(&mut self, song_pos_ms: f64, start_timestamp_ms: f64) {
         let hit_window_start = song_pos_ms - HIT_WINDOW_MS;
-        let render_window_start = song_pos_ms.max(self.visual_song_position) + self.render_distance_ms();
+        let render_dist = self.render_distance_ms();
+        let render_window_start = match &self.scroll_velocity {
+            Some(sv) => sv
+                .visible_horizon_ms(song_pos_ms, render_dist)
+                .max(song_pos_ms + render_dist),
+            None => song_pos_ms.max(self.visual_song_position) + render_dist,
+        };
         while self.next_note_index < self.notes.len() {
             let note = &self.notes[self.next_note_index];
             if note.data.time_ms < start_timestamp_ms || note.data.time_ms < hit_window_start {
@@ -183,16 +187,24 @@ impl Strumline {
         let downscroll = self.is_downscroll;
 
         for idx in self.active_start_index..self.next_note_index.min(self.notes.len()) {
+            let dist_ms = {
+                let note = &self.notes[idx];
+                match &self.scroll_velocity {
+                    Some(sv) => sv.distance_ms(vis_pos, note.data.time_ms),
+                    None => note.data.time_ms - vis_pos,
+                }
+            };
             let note = &mut self.notes[idx];
             if !note.killed && (note.handled_miss || note.has_been_hit) {
-                let y = rec_y + ((note.data.time_ms - vis_pos) * rate) as f32 + note.y_offset;
+                let y = rec_y + (dist_ms * rate) as f32 + note.y_offset;
                 let offscreen = if downscroll { y < -450.0 } else { y > 450.0 };
                 if offscreen {
                     note.killed = true;
                 }
             }
             if note.is_hold_note() && !note.hold_killed && note.hold_dropped {
-                let window_end = note.data.time_ms + note.data.sustain_length_ms + HIT_WINDOW_MS + render_dist / 8.0;
+                let tail_grace = HIT_WINDOW_MS.max(LAZER_TAIL_MEH_WINDOW_MS);
+                let window_end = note.data.time_ms + note.data.sustain_length_ms + tail_grace + render_dist / 8.0;
                 if song_pos_ms >= window_end {
                     note.hold_killed = true;
                 }

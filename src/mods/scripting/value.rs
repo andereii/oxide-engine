@@ -24,6 +24,25 @@ impl ScriptLanguage {
         }
     }
 
+    /// Parses a scripting language identifier declared in a mod manifest (e.g. `"lua"`, `"rhai"`).
+    /// Returns `None` for blank/invalid values containing path or whitespace characters.
+    pub fn from_manifest_name(raw: &str) -> Option<Self> {
+        let lower = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if lower.is_empty()
+            || !lower
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return None;
+        }
+        match lower.as_str() {
+            SCRIPT_EXT_RHAI => Some(Self::Rhai),
+            SCRIPT_EXT_LUA | "luajit" => Some(Self::Lua),
+            SCRIPT_EXT_WASM => Some(Self::Wasm),
+            other => Some(Self::Custom(other.to_string())),
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::Rhai => SCRIPT_EXT_RHAI,
@@ -31,6 +50,12 @@ impl ScriptLanguage {
             Self::Wasm => SCRIPT_EXT_WASM,
             Self::Custom(name) => name.as_str(),
         }
+    }
+}
+
+impl std::fmt::Display for ScriptLanguage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
     }
 }
 

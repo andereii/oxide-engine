@@ -1,6 +1,7 @@
 use bevy::audio::{AudioPlayer, PlaybackMode, PlaybackSettings, Volume};
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
+use bevy::text::Justify;
 
 use crate::animations::AnimationController;
 use crate::audio::{PcmSfxAudio, PcmSfxCache};
@@ -98,19 +99,34 @@ pub(super) struct HudTextSyncCache {
     hud_alpha_bits: u32,
     botplay_layout: bool,
     downscroll: bool,
+    centered: bool,
     initialized: bool,
 }
 
-fn compute_hud_text_layout(state: &PlayState) -> (String, Anchor, Vec3) {
+fn compute_hud_text_layout(state: &PlayState) -> (String, Anchor, Justify, Vec3) {
     let bg_y_flx = if state.player_strumline.is_downscroll {
         SCREEN_HEIGHT * HEALTH_BAR_Y_RATIO_DOWNSCROLL
     } else {
         SCREEN_HEIGHT * HEALTH_BAR_Y_RATIO_UPSCROLL
     };
-    let bx = (HEALTH_BAR_WIDTH * 0.5 - SCORE_TEXT_X_OFFSET).round();
     let by = (SCREEN_HEIGHT * 0.5 - (bg_y_flx + SCORE_TEXT_Y_OFFSET)).round();
     let text = state.score_text.clone();
-    (text, Anchor::TOP_LEFT, Vec3::new(bx, by, SCORE_TEXT_Z))
+    if state.score_hud_mode.is_centered() {
+        (
+            text,
+            Anchor::TOP_CENTER,
+            Justify::Center,
+            Vec3::new(0.0, by, SCORE_TEXT_Z),
+        )
+    } else {
+        let bx = (HEALTH_BAR_WIDTH * 0.5 - SCORE_TEXT_X_OFFSET).round();
+        (
+            text,
+            Anchor::TOP_LEFT,
+            Justify::Right,
+            Vec3::new(bx, by, SCORE_TEXT_Z),
+        )
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -122,6 +138,7 @@ pub(super) fn sync_hud_text(
             &mut Text2d,
             &mut TextColor,
             Option<&mut bevy::sprite::Text2dShadow>,
+            &mut TextLayout,
             &mut Anchor,
             &mut Transform,
             &mut Visibility,
@@ -131,6 +148,7 @@ pub(super) fn sync_hud_text(
 ) {
     let botplay_layout = state.is_bot_play_mode && state.custom_score_text.is_none();
     let downscroll = state.player_strumline.is_downscroll;
+    let centered = state.score_hud_mode.is_centered();
     let hud_alpha = state.hud_alpha.clamp(0.0, 1.0);
     let hud_alpha_bits = hud_alpha.to_bits();
     if cache.initialized
@@ -138,6 +156,7 @@ pub(super) fn sync_hud_text(
         && cache.hud_alpha_bits == hud_alpha_bits
         && cache.botplay_layout == botplay_layout
         && cache.downscroll == downscroll
+        && cache.centered == centered
     {
         return;
     }
@@ -146,20 +165,31 @@ pub(super) fn sync_hud_text(
     cache.hud_alpha_bits = hud_alpha_bits;
     cache.botplay_layout = botplay_layout;
     cache.downscroll = downscroll;
+    cache.centered = centered;
 
-    let (display_text, target_anchor, target_pos) = compute_hud_text_layout(&state);
+    let (display_text, target_anchor, target_justify, target_pos) = compute_hud_text_layout(&state);
     let vis = if hud_alpha > 0.001 {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
-    for (mut text, mut text_color, shadow_opt, mut anchor, mut transform, mut visibility) in
-        &mut hud_text
+    for (
+        mut text,
+        mut text_color,
+        shadow_opt,
+        mut layout,
+        mut anchor,
+        mut transform,
+        mut visibility,
+    ) in &mut hud_text
     {
         **text = display_text.clone();
         text_color.0 = text_color.0.with_alpha(hud_alpha);
         if let Some(mut shadow) = shadow_opt {
             shadow.color = shadow.color.with_alpha(hud_alpha);
+        }
+        if layout.justify != target_justify {
+            layout.justify = target_justify;
         }
         if *anchor != target_anchor {
             *anchor = target_anchor;

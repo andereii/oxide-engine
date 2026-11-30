@@ -6,6 +6,7 @@ pub mod core;
 pub mod docs;
 pub mod gameplay;
 pub mod notes;
+pub mod preferences;
 pub mod shaders;
 pub mod stage;
 pub mod state;
@@ -13,7 +14,7 @@ pub mod text_tweens;
 pub mod tweens;
 
 pub use bindings::{ScriptApiEntry, ScriptApiFn, collect_api_entries};
-pub use commands::{LogLevel, ScriptCommand, ScriptPropAnimKind};
+pub use commands::{LogLevel, ScrollVelocityPoint, ScriptCommand, ScriptPropAnimKind};
 pub use context::{
     MAX_CUSTOM_HOOK_DEPTH, NewTimerRequest, ScriptContext, parse_hex_rgba, script_clamp,
     script_lerp, script_remap,

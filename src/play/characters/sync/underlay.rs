@@ -78,12 +78,15 @@ pub(super) fn sync_underlay_actors(
         };
         ensure_pixel_sampler(&mut actor, images);
 
-        actor.slot.position = [
-            parent.position[0] + cfg.offset[0],
-            parent.position[1] + cfg.offset[1],
-        ];
+        let y_pos = if cfg.flip_y {
+            let total_h = parent.idle_size[1] * parent.scale[1] * actor.data.scale[1];
+            parent.position[1] + total_h + cfg.offset[1]
+        } else {
+            parent.position[1] + cfg.offset[1]
+        };
+        actor.slot.position = [parent.position[0] + cfg.offset[0], y_pos];
         actor.slot.scale = parent.scale;
-        actor.slot.flip = parent.flip;
+        actor.slot.flip = [parent.flip[0], parent.flip[1] ^ cfg.flip_y];
         actor.slot.scroll_factor = parent.scroll_factor;
         actor.slot.visible = parent.visible;
         actor.slot.opacity = 1.0;
@@ -91,7 +94,10 @@ pub(super) fn sync_underlay_actors(
         actor.idle_size = parent.idle_size;
         actor.facing_flip_x = parent.facing_flip_x;
 
-        let underlay_alpha = compute_underlay_alpha(parent.alpha);
+        let underlay_alpha = match cfg.fixed_alpha {
+            Some(a) => (parent.alpha * a).clamp(0.0, 1.0),
+            None => compute_underlay_alpha(parent.alpha),
+        };
         actor.mod_tint[3] = underlay_alpha;
         actor.mod_visible = parent.visible && underlay_alpha > 0.0005;
 

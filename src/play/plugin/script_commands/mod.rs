@@ -1,7 +1,7 @@
 mod chars;
 mod hud_audio;
 mod props;
-mod text;
+pub(crate) mod text;
 
 use std::collections::{HashMap, VecDeque};
 

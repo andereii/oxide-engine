@@ -52,16 +52,22 @@ pub(super) fn runtime_err(msg: impl Into<String>) -> Box<EvalAltResult> {
     Box::new(EvalAltResult::ErrorRuntime(msg.into().into(), Position::NONE))
 }
 
-pub(super) fn with_ctx<R>(f: impl FnOnce(&mut ScriptContext) -> R) -> Result<R, Box<EvalAltResult>> {
+pub(super) fn try_with_ctx<R>(
+    f: impl FnOnce(&mut ScriptContext) -> R,
+) -> Result<R, &'static str> {
     ACTIVE_CTX.with(|slot| {
         let mut borrow = slot
             .try_borrow_mut()
-            .map_err(|_| runtime_err("re-entrant script context borrow"))?;
+            .map_err(|_| "re-entrant script context borrow")?;
         let ctx = borrow
             .as_mut()
-            .ok_or_else(|| runtime_err("script API called outside active ScriptContext"))?;
+            .ok_or("script API called outside active ScriptContext")?;
         Ok(f(ctx))
     })
+}
+
+pub(super) fn with_ctx<R>(f: impl FnOnce(&mut ScriptContext) -> R) -> Result<R, Box<EvalAltResult>> {
+    try_with_ctx(f).map_err(runtime_err)
 }
 
 pub(super) fn script_value_from_rhai(dynamic: &Dynamic) -> ScriptValue {

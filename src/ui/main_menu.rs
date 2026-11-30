@@ -1,5 +1,3 @@
-use std::fs;
-
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use serde::Deserialize;
@@ -146,15 +144,23 @@ fn load_story_weeks(mods: &ModRegistry) -> Vec<StoryWeekEntry> {
         "weekend1",
         "sserafim",
     ];
+    let mut candidate_ids: Vec<String> = ordered_ids.iter().map(|s| (*s).to_string()).collect();
+    for file in mods.list_dir("ui/story-mode/levels") {
+        if let Some(stem) = file.strip_suffix(".json")
+            && !candidate_ids.iter().any(|existing| existing == stem)
+        {
+            candidate_ids.push(stem.to_string());
+        }
+    }
     let mut out = Vec::new();
-    for id in ordered_ids {
+    for id in candidate_ids {
         let rel = format!("ui/story-mode/levels/{id}.json");
         if let Ok(raw) = mods.read_to_string_merged(&rel)
             && let Ok(parsed) = serde_json::from_str::<LevelData>(&raw)
             && !parsed.songs.is_empty()
         {
             out.push(StoryWeekEntry {
-                id: id.to_string(),
+                id: id.clone(),
                 name: if parsed.name.is_empty() {
                     id.to_uppercase()
                 } else {
@@ -180,18 +186,11 @@ fn load_story_weeks(mods: &ModRegistry) -> Vec<StoryWeekEntry> {
 
 fn load_freeplay_songs(mods: &ModRegistry) -> Vec<FreeplaySongEntry> {
     let mut entries = Vec::new();
-    let Some(songs_dir) = mods.resolve_dir("gameplay/songs") else {
-        return entries;
-    };
-    let Ok(read) = fs::read_dir(&songs_dir) else {
-        return entries;
-    };
-    let mut dirs: Vec<_> = read
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+    let dirs: Vec<String> = mods
+        .list_dir("gameplay/songs")
+        .into_iter()
+        .filter(|id| mods.resolve_dir(&format!("gameplay/songs/{id}")).is_some())
         .collect();
-    dirs.sort();
     for id in dirs {
         let meta_rel = format!("gameplay/songs/{id}/chart/meta.json");
         let mut display = id.clone();
@@ -257,7 +256,11 @@ fn spawn_main_menu_root(
     let bg_srv = mods
         .resolve_asset_server_path(MENU_BG_PATH)
         .unwrap_or_else(|| MENU_BG_PATH.to_string());
-    let bg_tex: Handle<Image> = asset_server.load(bg_srv);
+    let bg_tex: Handle<Image> = crate::play::characters::asset_cache::load_gpu_only_texture(
+        asset_server,
+        bg_srv,
+        false,
+    );
     commands.spawn((
         Sprite::from_image(bg_tex),
         Anchor::CENTER,
@@ -270,7 +273,11 @@ fn spawn_main_menu_root(
     let mag_srv = mods
         .resolve_asset_server_path(MENU_MAGENTA_PATH)
         .unwrap_or_else(|| MENU_MAGENTA_PATH.to_string());
-    let mag_tex: Handle<Image> = asset_server.load(mag_srv);
+    let mag_tex: Handle<Image> = crate::play::characters::asset_cache::load_gpu_only_texture(
+        asset_server,
+        mag_srv,
+        false,
+    );
     commands.spawn((
         Sprite::from_image(mag_tex),
         Anchor::CENTER,
@@ -359,7 +366,11 @@ fn spawn_main_menu_root(
     let desat_srv = mods
         .resolve_asset_server_path(MENU_DESAT_PATH)
         .unwrap_or_else(|| MENU_DESAT_PATH.to_string());
-    let desat_tex: Handle<Image> = asset_server.load(desat_srv);
+    let desat_tex: Handle<Image> = crate::play::characters::asset_cache::load_gpu_only_texture(
+        asset_server,
+        desat_srv,
+        false,
+    );
     commands.spawn((
         Sprite {
             image: desat_tex,
@@ -393,7 +404,11 @@ fn spawn_main_menu_root(
     ));
 }
 
-fn format_subscreen_text(menu: &MainMenuState, app_scene: &AppScene) -> String {
+fn format_subscreen_text(
+    menu: &MainMenuState,
+    app_scene: &AppScene,
+    prefs: Option<&crate::core::preferences::UserPreferences>,
+) -> String {
     match menu.sub_screen {
         MainMenuSubScreen::Root => String::new(),
         MainMenuSubScreen::StorySelect => {
@@ -435,30 +450,458 @@ fn format_subscreen_text(menu: &MainMenuState, app_scene: &AppScene) -> String {
             }
             out
         }
-        MainMenuSubScreen::Options => {
-            let o = &app_scene.options;
-            let rows = [
-                ("Downscroll", if o.downscroll { "ON" } else { "OFF" }),
-                ("Ghost Tapping", if o.ghost_tap { "ON" } else { "OFF" }),
-                ("Botplay", if o.botplay { "ON" } else { "OFF" }),
-                ("Practice Mode", if o.practice_mode { "ON" } else { "OFF" }),
-                ("Shaders", if !o.no_shaders { "ON" } else { "OFF" }),
-                ("Lyrics Style", o.subtitle_template.label()),
-                ("Lyrics Fill", o.subtitle_highlight.label()),
-                ("Lyrics Gap", o.subtitle_idle_label()),
-            ];
-            let mut out = String::from("OPTIONS\n\n");
-            for (i, (label, val)) in rows.iter().enumerate() {
-                let marker = if i == menu.options_idx { "> " } else { "  " };
-                out.push_str(&format!("{marker}{label}: {val}\n"));
-            }
-            out.push_str("\n[Up/Down] Select  [Enter/Left/Right] Toggle  [Esc] Back");
-            out
-        }
+        MainMenuSubScreen::Options => format_options_subscreen(menu.options_idx, app_scene, prefs),
         MainMenuSubScreen::Credits => String::from(
             "CREDITS\n\nFRIDAY NIGHT FUNKIN'\nThe Funkin' Crew Inc.\n\nOXIDE ENGINE\nPorted in Rust + Bevy\n\n[Esc] Back",
         ),
     }
+}
+
+const BUILTIN_OPTIONS_COUNT: usize = 28;
+
+fn build_options_rows(
+    app_scene: &AppScene,
+    prefs: Option<&crate::core::preferences::UserPreferences>,
+) -> Vec<(String, String, String)> {
+    let snap = prefs.map(|p| p.snapshot()).unwrap_or_default();
+    let ov = |key: &str| {
+        if prefs.is_some_and(|p| p.is_overridden(key)) {
+            " *"
+        } else {
+            ""
+        }
+    };
+    let on_off = |b: bool| if b { "ON" } else { "OFF" };
+    let mut rows: Vec<(String, String, String)> = vec![
+        (
+            "Naughtyness".into(),
+            format!("{}{}", on_off(snap.naughtyness), ov("naughtyness")),
+            "Display raunchy content such as swearing.".into(),
+        ),
+        (
+            "Downscroll".into(),
+            format!("{}{}", on_off(snap.downscroll), ov("downscroll")),
+            "Notes move downwards toward the strumline at the bottom.".into(),
+        ),
+        (
+            "Strumline Background".into(),
+            format!("{}%{}", snap.strumline_background_opacity, ov("strumlineBackgroundOpacity")),
+            "Semi-transparent background opacity behind the strumline.".into(),
+        ),
+        (
+            "Flashing Lights".into(),
+            format!("{}{}", on_off(snap.flashing_lights), ov("flashingLights")),
+            "Dampen intense screen flashes when disabled.".into(),
+        ),
+        (
+            "Camera Zooms".into(),
+            format!("{}{}", on_off(snap.zoom_camera), ov("zoomCamera")),
+            "Bounce camera zoom synchronized to the beat.".into(),
+        ),
+        (
+            "Subtitles".into(),
+            format!("{}{}", on_off(snap.subtitles), ov("subtitles")),
+            "Show lyrics and cutscene subtitles.".into(),
+        ),
+        (
+            "Debug Display".into(),
+            format!("{}{}", snap.debug_display.as_str(), ov("debugDisplay")),
+            "Show FPS, frame delay (ms), and RAM overlay (Off / Simple / Advanced).".into(),
+        ),
+        (
+            "Debug Display BG".into(),
+            format!("{}%{}", snap.debug_display_bg_opacity, ov("debugDisplayBGOpacity")),
+            "Background opacity of the debug overlay.".into(),
+        ),
+        (
+            "Pause on Unfocus".into(),
+            format!("{}{}", on_off(snap.auto_pause), ov("autoPause")),
+            "Automatically pause songs when the window loses focus.".into(),
+        ),
+        (
+            "Launch in Fullscreen".into(),
+            format!("{}{}", on_off(snap.auto_fullscreen), ov("autoFullscreen")),
+            "Start the game in fullscreen mode on launch.".into(),
+        ),
+        (
+            "VSync".into(),
+            format!("{}{}", snap.vsync_mode.as_str(), ov("vsyncMode")),
+            "Match framerate with your monitor refresh rate (Off / On / Adaptive).".into(),
+        ),
+        (
+            "Unlocked Framerate".into(),
+            format!("{}{}", on_off(snap.unlocked_framerate), ov("unlockedFramerate")),
+            "Unlock framerate cap (mutually exclusive with FPS cap).".into(),
+        ),
+        (
+            "FPS".into(),
+            format!("{}{}", snap.framerate, ov("framerate")),
+            "Target maximum framerate when framerate cap is active (30-500).".into(),
+        ),
+        (
+            "Global Offset".into(),
+            format!("{} ms{}", snap.global_offset, ov("globalOffset")),
+            "Global audio timing offset in milliseconds.".into(),
+        ),
+        (
+            "Audio-Visual Offset".into(),
+            format!("{} ms{}", snap.audio_visual_offset, ov("audioVisualOffset")),
+            "Audio-visual calibration offset in milliseconds.".into(),
+        ),
+        (
+            "Haptics".into(),
+            format!("{}{}", snap.haptics_mode.as_str(), ov("hapticsMode")),
+            "Gamepad / device haptic feedback mode (All / Notes Only / None).".into(),
+        ),
+        (
+            "Haptics Intensity".into(),
+            format!("{:.1}x{}", snap.haptics_intensity_multiplier, ov("hapticsIntensityMultiplier")),
+            "Intensity multiplier for haptic feedback (0.1x - 5.0x).".into(),
+        ),
+        (
+            "Screenshot Hide Mouse".into(),
+            format!("{}{}", on_off(snap.screenshot.should_hide_mouse), ov("shouldHideMouse")),
+            "Hide mouse cursor when taking screenshots.".into(),
+        ),
+        (
+            "Screenshot Preview".into(),
+            format!("{}{}", on_off(snap.screenshot.fancy_preview), ov("fancyPreview")),
+            "Show a preview thumbnail after capturing a screenshot.".into(),
+        ),
+        (
+            "Preview on Save".into(),
+            format!("{}{}", on_off(snap.screenshot.preview_on_save), ov("previewOnSave")),
+            "Only show screenshot preview once saved to disk.".into(),
+        ),
+        (
+            "Discord RPC".into(),
+            format!("{}{}", on_off(snap.enabled_discord_rpc), ov("enabledDiscordRPC")),
+            "Enable Discord Rich Presence integration.".into(),
+        ),
+        (
+            "Ghost Tapping".into(),
+            format!("{}{}", on_off(snap.ghost_tap), ov("ghostTap")),
+            "Allow pressing keys with no notes nearby without missing.".into(),
+        ),
+        (
+            "Shaders".into(),
+            format!("{}{}", on_off(!snap.no_shaders), ov("noShaders")),
+            "Enable stage and character WGSL shaders.".into(),
+        ),
+        (
+            "Lyrics Style".into(),
+            snap.parsed_subtitle_template().label().to_string(),
+            "Visual style for song lyrics overlay.".into(),
+        ),
+        (
+            "Lyrics Fill".into(),
+            snap.parsed_subtitle_highlight().label().to_string(),
+            "Highlight progression mode for song lyrics.".into(),
+        ),
+        (
+            "Lyrics Gap".into(),
+            snap.subtitle_idle_label().to_string(),
+            "Idle indicator displayed between lyric lines.".into(),
+        ),
+        (
+            "Scoring System".into(),
+            format!(
+                "{}{}",
+                if snap.lazer_scoring { "OSU!LAZER" } else { "V-SLICE" },
+                ov("lazerScoring")
+            ),
+            "osu!lazer 1M scoring with LN body combo breaks & tail release timing.".into(),
+        ),
+        (
+            "Score Info".into(),
+            format!(
+                "{}{}",
+                snap.parsed_score_hud_mode().label(),
+                ov("scoreHudMode")
+            ),
+            String::new(),
+        ),
+    ];
+
+    // Session-only playtest toggles (kept in AppScene::options)
+    rows.push((
+        "Botplay (Session)".into(),
+        on_off(app_scene.options.botplay).into(),
+        "Let the CPU play notes automatically this session.".into(),
+    ));
+    rows.push((
+        "Practice Mode (Session)".into(),
+        on_off(app_scene.options.practice_mode).into(),
+        "Prevent Game Over on 0 HP this session.".into(),
+    ));
+
+    // Mod-registered custom preferences
+    if let Some(p) = prefs {
+        for def in p.mod_pref_defs() {
+            let val = p
+                .get_mod_pref(&def.mod_id, &def.key)
+                .unwrap_or_else(|| def.default_value.clone());
+            let star = if p.is_mod_pref_overridden(&def.mod_id, &def.key) {
+                " *"
+            } else {
+                ""
+            };
+            rows.push((
+                format!("[{}] {}", def.mod_id, def.label),
+                format!("{}{}", def.format_display(&val), star),
+                if def.description.is_empty() {
+                    format!("Custom preference from mod '{}'.", def.mod_id)
+                } else {
+                    def.description
+                },
+            ));
+        }
+    }
+    rows
+}
+
+fn format_options_subscreen(
+    selected_idx: usize,
+    app_scene: &AppScene,
+    prefs: Option<&crate::core::preferences::UserPreferences>,
+) -> String {
+    let rows = build_options_rows(app_scene, prefs);
+    let total = rows.len();
+    let sel = selected_idx.min(total.saturating_sub(1));
+    let mut out = String::from("OPTIONS (V-SLICE + MODS)\n\n");
+    let start = sel.saturating_sub(5);
+    let end = (start + 11).min(total);
+    for (i, (label, val, _)) in rows.iter().enumerate().take(end).skip(start) {
+        let marker = if i == sel { "> " } else { "  " };
+        out.push_str(&format!("{marker}{label}: {val}\n"));
+    }
+    if let Some((_, _, desc)) = rows.get(sel)
+        && !desc.is_empty()
+    {
+        out.push_str(&format!("\n{desc}"));
+    }
+    out.push_str("\n[Up/Down] Select  [Left/Right/Enter] Change  [Esc] Back");
+    out
+}
+
+fn apply_option_step(
+    idx: usize,
+    dir: i32,
+    app_scene: &mut AppScene,
+    prefs: Option<&crate::core::preferences::UserPreferences>,
+) {
+    if let Some(p) = prefs {
+        let snap = p.snapshot();
+        match idx {
+            0 => {
+                let _ = p.set_saved("naughtyness", serde_json::json!(!snap.naughtyness));
+            }
+            1 => {
+                let _ = p.set_saved("downscroll", serde_json::json!(!snap.downscroll));
+            }
+            2 => {
+                let next = (i32::from(snap.strumline_background_opacity) + dir * 10).clamp(0, 100);
+                let _ = p.set_saved("strumlineBackgroundOpacity", serde_json::json!(next));
+            }
+            3 => {
+                let _ = p.set_saved("flashingLights", serde_json::json!(!snap.flashing_lights));
+            }
+            4 => {
+                let _ = p.set_saved("zoomCamera", serde_json::json!(!snap.zoom_camera));
+            }
+            5 => {
+                let _ = p.set_saved("subtitles", serde_json::json!(!snap.subtitles));
+            }
+            6 => {
+                let next = if dir < 0 {
+                    snap.debug_display.prev()
+                } else {
+                    snap.debug_display.next()
+                };
+                let _ = p.set_saved("debugDisplay", serde_json::json!(next.as_str()));
+            }
+            7 => {
+                let next = (i32::from(snap.debug_display_bg_opacity) + dir * 10).clamp(0, 100);
+                let _ = p.set_saved("debugDisplayBGOpacity", serde_json::json!(next));
+            }
+            8 => {
+                let _ = p.set_saved("autoPause", serde_json::json!(!snap.auto_pause));
+            }
+            9 => {
+                let _ = p.set_saved("autoFullscreen", serde_json::json!(!snap.auto_fullscreen));
+            }
+            10 => {
+                let next = if dir < 0 {
+                    snap.vsync_mode.prev()
+                } else {
+                    snap.vsync_mode.next()
+                };
+                let _ = p.set_saved("vsyncMode", serde_json::json!(next.as_str()));
+            }
+            11 => {
+                let _ = p.set_saved(
+                    "unlockedFramerate",
+                    serde_json::json!(!snap.unlocked_framerate),
+                );
+            }
+            12 => {
+                let next = (snap.framerate as i32 + dir * 5).clamp(30, 500);
+                let _ = p.set_saved("framerate", serde_json::json!(next));
+            }
+            13 => {
+                let next = (snap.global_offset + dir * 5).clamp(-500, 500);
+                let _ = p.set_saved("globalOffset", serde_json::json!(next));
+            }
+            14 => {
+                let next = (snap.audio_visual_offset + dir * 5).clamp(-500, 500);
+                let _ = p.set_saved("audioVisualOffset", serde_json::json!(next));
+            }
+            15 => {
+                let next = if dir < 0 {
+                    snap.haptics_mode.prev()
+                } else {
+                    snap.haptics_mode.next()
+                };
+                let _ = p.set_saved("hapticsMode", serde_json::json!(next.as_str()));
+            }
+            16 => {
+                let next = ((snap.haptics_intensity_multiplier + (dir as f32) * 0.1) * 10.0).round()
+                    / 10.0;
+                let _ = p.set_saved(
+                    "hapticsIntensityMultiplier",
+                    serde_json::json!(next.clamp(0.1, 5.0)),
+                );
+            }
+            17 => {
+                let _ = p.set_saved(
+                    "shouldHideMouse",
+                    serde_json::json!(!snap.screenshot.should_hide_mouse),
+                );
+            }
+            18 => {
+                let _ = p.set_saved(
+                    "fancyPreview",
+                    serde_json::json!(!snap.screenshot.fancy_preview),
+                );
+            }
+            19 => {
+                let _ = p.set_saved(
+                    "previewOnSave",
+                    serde_json::json!(!snap.screenshot.preview_on_save),
+                );
+            }
+            20 => {
+                let _ = p.set_saved(
+                    "enabledDiscordRPC",
+                    serde_json::json!(!snap.enabled_discord_rpc),
+                );
+            }
+            21 => {
+                let _ = p.set_saved("ghostTap", serde_json::json!(!snap.ghost_tap));
+            }
+            22 => {
+                let _ = p.set_saved("noShaders", serde_json::json!(!snap.no_shaders));
+            }
+            23 => {
+                let cur = snap.parsed_subtitle_template();
+                let next = if dir < 0 { cur.prev() } else { cur.next() };
+                let key = match next {
+                    crate::play::hud::subtitles::SubtitleTemplate::Simple => "simple",
+                    crate::play::hud::subtitles::SubtitleTemplate::ScrollThreeLine => "scroll",
+                    crate::play::hud::subtitles::SubtitleTemplate::BounceLetters => "bounce",
+                };
+                let _ = p.set_saved("subtitleTemplate", serde_json::json!(key));
+            }
+            24 => {
+                let cur = snap.parsed_subtitle_highlight();
+                let next = if dir < 0 { cur.prev() } else { cur.next() };
+                let key = match next {
+                    crate::play::hud::subtitles::SubtitleHighlightMode::Line => "line",
+                    crate::play::hud::subtitles::SubtitleHighlightMode::Word => "word",
+                    crate::play::hud::subtitles::SubtitleHighlightMode::Letter => "letter",
+                };
+                let _ = p.set_saved("subtitleHighlight", serde_json::json!(key));
+            }
+            25 => {
+                let next = if dir < 0 {
+                    (snap.subtitle_idle_preset + 2) % 3
+                } else {
+                    (snap.subtitle_idle_preset + 1) % 3
+                };
+                let _ = p.set_saved("subtitleIdlePreset", serde_json::json!(next));
+            }
+            26 => {
+                let _ = p.set_saved("lazerScoring", serde_json::json!(!snap.lazer_scoring));
+            }
+            27 => {
+                let next = if dir < 0 {
+                    snap.parsed_score_hud_mode().prev()
+                } else {
+                    snap.parsed_score_hud_mode().next()
+                };
+                let _ = p.set_saved("scoreHudMode", serde_json::json!(next.as_str()));
+            }
+            28 => app_scene.options.botplay = !app_scene.options.botplay,
+            29 => app_scene.options.practice_mode = !app_scene.options.practice_mode,
+            other => {
+                let mod_idx = other.saturating_sub(BUILTIN_OPTIONS_COUNT + 2);
+                let defs = p.mod_pref_defs();
+                if let Some(def) = defs.get(mod_idx) {
+                    p.step_mod_pref(&def.mod_id, &def.key, dir);
+                }
+            }
+        }
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct MainMenuQueries<'w, 's> {
+    entities: Query<'w, 's, Entity, With<MainMenuEntity>>,
+    items_q: Query<
+        'w,
+        's,
+        (
+            &'static MainMenuItemVisual,
+            &'static mut Sprite,
+            &'static mut AnimationController,
+            &'static mut Transform,
+            &'static mut Visibility,
+        ),
+    >,
+    mag_q: Query<
+        'w,
+        's,
+        &'static mut Visibility,
+        (
+            With<MainMenuMagentaBg>,
+            Without<MainMenuItemVisual>,
+            Without<MainMenuSubOverlay>,
+            Without<MainMenuOverlayText>,
+        ),
+    >,
+    bg_q: Query<'w, 's, (&'static MainMenuBg, &'static mut Transform), Without<MainMenuItemVisual>>,
+    sub_bg_q: Query<
+        'w,
+        's,
+        &'static mut Visibility,
+        (
+            With<MainMenuSubOverlay>,
+            Without<MainMenuItemVisual>,
+            Without<MainMenuMagentaBg>,
+            Without<MainMenuOverlayText>,
+        ),
+    >,
+    sub_txt_q: Query<
+        'w,
+        's,
+        (&'static mut Text2d, &'static mut Visibility),
+        (
+            With<MainMenuOverlayText>,
+            Without<MainMenuSubOverlay>,
+            Without<MainMenuItemVisual>,
+            Without<MainMenuMagentaBg>,
+        ),
+    >,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,19 +913,17 @@ pub fn tick_main_menu_system(
     mut layouts: ResMut<Assets<TextureAtlasLayout>>,
     keys: Res<ButtonInput<KeyCode>>,
     controls: Res<Controls>,
+    preferences: Option<Res<crate::core::preferences::UserPreferences>>,
+    quick_panel: Option<Res<crate::ui::QuickPanelState>>,
     mut app_scene: ResMut<AppScene>,
     mut shared: ResMut<MenuSharedState>,
     mut menu: ResMut<MainMenuState>,
-    entities: Query<Entity, With<MainMenuEntity>>,
-    mut items_q: Query<(&MainMenuItemVisual, &mut Sprite, &mut AnimationController, &mut Transform, &mut Visibility)>,
-    mut mag_q: Query<&mut Visibility, (With<MainMenuMagentaBg>, Without<MainMenuItemVisual>, Without<MainMenuSubOverlay>, Without<MainMenuOverlayText>)>,
-    mut bg_q: Query<(&MainMenuBg, &mut Transform), Without<MainMenuItemVisual>>,
-    mut sub_bg_q: Query<&mut Visibility, (With<MainMenuSubOverlay>, Without<MainMenuItemVisual>, Without<MainMenuMagentaBg>, Without<MainMenuOverlayText>)>,
-    mut sub_txt_q: Query<(&mut Text2d, &mut Visibility), (With<MainMenuOverlayText>, Without<MainMenuSubOverlay>, Without<MainMenuItemVisual>, Without<MainMenuMagentaBg>)>,
+    mut queries: MainMenuQueries,
 ) {
     if app_scene.current != ActiveScene::MainMenu {
         if menu.active {
-            cleanup_main_menu(&mut commands, &mut menu, &entities);
+            cleanup_main_menu(&mut commands, &mut menu, &queries.entities);
+            shared.request_heap_trim();
         }
         return;
     }
@@ -510,7 +951,7 @@ pub fn tick_main_menu_system(
     let lerp_t = (1.0 - (1.0 - 0.06_f32).powf(dt * 60.0)).clamp(0.0, 1.0);
     menu.cam_current_y += (menu.cam_follow_y - menu.cam_current_y) * lerp_t;
 
-    for (bg, mut tf) in &mut bg_q {
+    for (bg, mut tf) in &mut queries.bg_q {
         tf.translation.y = -menu.cam_current_y * bg.0;
     }
 
@@ -520,8 +961,7 @@ pub fn tick_main_menu_system(
     } else {
         1.0
     };
-    for (item, mut spr, mut ctrl, mut tf, mut vis) in &mut items_q {
-        ctrl.update(dt, None);
+    for (item, mut spr, ctrl, mut tf, mut vis) in &mut queries.items_q {
         if let Some(idx) = ctrl.current_atlas_index() {
             set_atlas_index(&mut spr, idx);
         }
@@ -554,7 +994,7 @@ pub fn tick_main_menu_system(
         } else {
             menu.magenta_visible = false;
         }
-        for mut vis in &mut mag_q {
+        for mut vis in &mut queries.mag_q {
             *vis = if menu.magenta_visible {
                 Visibility::Visible
             } else {
@@ -566,7 +1006,7 @@ pub fn tick_main_menu_system(
         if menu.fade_out_timer_s <= 0.0 {
             menu.interacting = false;
             menu.magenta_visible = false;
-            for mut vis in &mut mag_q {
+            for mut vis in &mut queries.mag_q {
                 *vis = Visibility::Hidden;
             }
             match menu.selected_index {
@@ -586,7 +1026,7 @@ pub fn tick_main_menu_system(
 
     // Sync subscreen overlay visibility & text
     let show_overlay = menu.sub_screen != MainMenuSubScreen::Root;
-    for mut vis in &mut sub_bg_q {
+    for mut vis in &mut queries.sub_bg_q {
         *vis = if show_overlay {
             Visibility::Visible
         } else {
@@ -595,8 +1035,8 @@ pub fn tick_main_menu_system(
     }
     if menu.overlay_dirty {
         menu.overlay_dirty = false;
-        let body = format_subscreen_text(&menu, &app_scene);
-        for (mut t2d, mut vis) in &mut sub_txt_q {
+        let body = format_subscreen_text(&menu, &app_scene, preferences.as_deref());
+        for (mut t2d, mut vis) in &mut queries.sub_txt_q {
             **t2d = body.clone();
             *vis = if show_overlay {
                 Visibility::Visible
@@ -604,6 +1044,10 @@ pub fn tick_main_menu_system(
                 Visibility::Hidden
             };
         }
+    }
+
+    if quick_panel.is_some_and(|qp| qp.is_open()) {
+        return;
     }
 
     let up_hit = controls.just_pressed(&keys, Action::UiUp)
@@ -638,7 +1082,7 @@ pub fn tick_main_menu_system(
             }
             if changed {
                 play_menu_sfx(&mut commands, &mods, &asset_server, SCROLL_SFX_PATH, 0.7);
-                for (item, _, mut ctrl, _, _) in &mut items_q {
+                for (item, _, mut ctrl, _, _) in &mut queries.items_q {
                     if item.index == menu.selected_index {
                         ctrl.play("selected", true, false, 0);
                         menu.cam_follow_y = item.base_y_world;
@@ -746,45 +1190,24 @@ pub fn tick_main_menu_system(
             }
         }
         MainMenuSubScreen::Options => {
-            const OPTIONS_COUNT: usize = 8;
+            let mod_count = preferences
+                .as_deref()
+                .map_or(0, |p| p.mod_pref_defs().len());
+            let total_options = BUILTIN_OPTIONS_COUNT + 2 + mod_count;
+            if menu.options_idx >= total_options {
+                menu.options_idx = total_options.saturating_sub(1);
+            }
             if up_hit {
-                menu.options_idx = (menu.options_idx + OPTIONS_COUNT - 1) % OPTIONS_COUNT;
+                menu.options_idx = (menu.options_idx + total_options - 1) % total_options;
                 menu.overlay_dirty = true;
                 play_menu_sfx(&mut commands, &mods, &asset_server, SCROLL_SFX_PATH, 0.7);
             } else if down_hit {
-                menu.options_idx = (menu.options_idx + 1) % OPTIONS_COUNT;
+                menu.options_idx = (menu.options_idx + 1) % total_options;
                 menu.overlay_dirty = true;
                 play_menu_sfx(&mut commands, &mods, &asset_server, SCROLL_SFX_PATH, 0.7);
             } else if left_hit || right_hit || accept_hit {
-                match menu.options_idx {
-                    0 => app_scene.options.downscroll = !app_scene.options.downscroll,
-                    1 => app_scene.options.ghost_tap = !app_scene.options.ghost_tap,
-                    2 => app_scene.options.botplay = !app_scene.options.botplay,
-                    3 => app_scene.options.practice_mode = !app_scene.options.practice_mode,
-                    4 => app_scene.options.no_shaders = !app_scene.options.no_shaders,
-                    5 => {
-                        app_scene.options.subtitle_template = if left_hit {
-                            app_scene.options.subtitle_template.prev()
-                        } else {
-                            app_scene.options.subtitle_template.next()
-                        };
-                    }
-                    6 => {
-                        app_scene.options.subtitle_highlight = if left_hit {
-                            app_scene.options.subtitle_highlight.prev()
-                        } else {
-                            app_scene.options.subtitle_highlight.next()
-                        };
-                    }
-                    7 => {
-                        app_scene.options.subtitle_idle_preset = if left_hit {
-                            (app_scene.options.subtitle_idle_preset + 2) % 3
-                        } else {
-                            (app_scene.options.subtitle_idle_preset + 1) % 3
-                        };
-                    }
-                    _ => {}
-                }
+                let dir = if left_hit { -1 } else { 1 };
+                apply_option_step(menu.options_idx, dir, &mut app_scene, preferences.as_deref());
                 menu.overlay_dirty = true;
                 play_menu_sfx(&mut commands, &mods, &asset_server, CONFIRM_SFX_PATH, 0.5);
             } else if back_hit {

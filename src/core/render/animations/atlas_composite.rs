@@ -554,7 +554,7 @@ pub fn build_attached_piece(
 /// Resolves the active child frame index for a symbol instance, returning `None`
 /// when `SingleFrame` (`SF`) points past the end of the symbol (`first_frame >= dur`)
 /// or when the target symbol has no frames (`dur == 0`), matching `flixel-animate`.
-pub(super) fn resolve_child_tick(
+pub(crate) fn resolve_child_tick(
     loop_mode: &str,
     first_frame: usize,
     last_frame: isize,
@@ -583,7 +583,7 @@ pub(super) fn resolve_child_tick(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn collect_single_layer_frame_pieces(
+pub(crate) fn collect_single_layer_frame_pieces(
     atlas: &AnimateAtlas,
     indices: &HashMap<String, usize>,
     frame: &super::animate_atlas::AnimateTimelineFrame,
@@ -646,7 +646,7 @@ pub(super) fn collect_single_layer_frame_pieces(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn collect_single_layer_tick_pieces(
+pub(crate) fn collect_single_layer_tick_pieces(
     atlas: &AnimateAtlas,
     indices: &HashMap<String, usize>,
     layer: &AnimateTimelineLayer,
@@ -770,7 +770,7 @@ pub(super) fn mul_color(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 #[inline]
-pub(super) fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+pub(crate) fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
     [
         a[0] * b[0] + a[2] * b[1],
         a[1] * b[0] + a[3] * b[1],
@@ -779,23 +779,4 @@ pub(super) fn mul_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
         a[0] * b[4] + a[2] * b[5] + a[4],
         a[1] * b[4] + a[3] * b[5] + a[5],
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_child_tick;
-
-    #[test]
-    fn single_frame_out_of_range_returns_none() {
-        assert_eq!(resolve_child_tick("SF", 8, -1, 0, 2), None);
-        assert_eq!(resolve_child_tick("singleframe", 2, -1, 5, 2), None);
-        assert_eq!(resolve_child_tick("SF", 1, -1, 5, 2), Some(1));
-        assert_eq!(resolve_child_tick("LP", 0, -1, 0, 0), None);
-    }
-
-    #[test]
-    fn loop_and_play_once_ticks_clamp_within_span() {
-        assert_eq!(resolve_child_tick("PO", 1, -1, 10, 4), Some(3));
-        assert_eq!(resolve_child_tick("LP", 1, 2, 3, 4), Some(2));
-    }
 }

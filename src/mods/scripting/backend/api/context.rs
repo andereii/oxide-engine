@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::core::preferences::UserPreferences;
 use crate::mods::{ModRegistry, ModStore};
 use crate::scripting::value::ScriptValue;
 use crate::utils::easing::EaseKind;
@@ -46,6 +47,7 @@ pub struct ScriptContext {
     pub pending_custom_hooks: Vec<CustomHookRequest>,
     pub registry: Arc<ModRegistry>,
     pub store: ModStore,
+    pub preferences: UserPreferences,
     pub rng_state: u64,
 }
 
@@ -54,6 +56,16 @@ impl ScriptContext {
         snapshot: ScriptStateSnapshot,
         registry: Arc<ModRegistry>,
         store: ModStore,
+        rng_state: u64,
+    ) -> Self {
+        Self::with_preferences(snapshot, registry, store, UserPreferences::in_memory(), rng_state)
+    }
+
+    pub fn with_preferences(
+        snapshot: ScriptStateSnapshot,
+        registry: Arc<ModRegistry>,
+        store: ModStore,
+        preferences: UserPreferences,
         rng_state: u64,
     ) -> Self {
         let mutable = ScriptMutableState::from_snapshot(&snapshot);
@@ -71,6 +83,7 @@ impl ScriptContext {
             pending_custom_hooks: Vec::new(),
             registry,
             store,
+            preferences,
             rng_state: if rng_state == 0 { 0x9E37_79B9_7F4A_7C15 } else { rng_state },
         }
     }
@@ -91,6 +104,7 @@ impl ScriptContext {
             pending_custom_hooks: Vec::new(),
             registry: Arc::clone(&self.registry),
             store: ModStore::default(),
+            preferences: self.preferences.clone(),
             rng_state: self.rng_state,
         }
     }

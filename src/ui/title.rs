@@ -16,8 +16,8 @@ use crate::utils::constants::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::utils::ecs::{set_atlas_index, set_sprite_atlas, set_sprite_color, set_visibility};
 
 use super::menu_shared::{
-    ActiveScene, AppScene, MENU_BPM, MenuSharedState, flixel_to_bevy_tl, load_sparrow_sprite,
-    play_menu_sfx, pseudo_random_index,
+    ActiveScene, AppScene, MENU_BPM, MenuSharedState, flixel_to_bevy_tl,
+    load_sparrow_sprite_with_size, play_menu_sfx, pseudo_random_index,
 };
 
 const TITLE_INTRO_PATH: &str = "ui/title/intro-text.txt";
@@ -38,6 +38,11 @@ pub struct TitleLogoSprite;
 
 #[derive(Component)]
 pub struct TitleGfSprite;
+
+#[derive(Component)]
+pub struct TitleTrimmedSprite {
+    pub base_center: Vec3,
+}
 
 #[derive(Component)]
 pub struct TitleCredBackdrop;
@@ -243,19 +248,25 @@ fn spawn_title_visuals(
         looped: false,
         ..Default::default()
     }];
-    if let Some((spr, ctrl)) =
-        load_sparrow_sprite(mods, asset_server, layouts, TITLE_LOGO_PATH, &logo_anims)
+    if let Some((spr, ctrl, size)) =
+        load_sparrow_sprite_with_size(mods, asset_server, layouts, TITLE_LOGO_PATH, &logo_anims)
     {
-        let pos = flixel_to_bevy_tl(-150.0, -100.0, 2.0);
+        let base_center = flixel_to_bevy_tl(-150.0 + size[0] * 0.5, -100.0 + size[1] * 0.5, 2.0);
+        let init_off = ctrl.current_frame_offset();
         let ent = commands
             .spawn((
                 spr,
-                Anchor::TOP_LEFT,
-                Transform::from_translation(pos),
+                Anchor::CENTER,
+                Transform::from_xyz(
+                    base_center.x + init_off[0],
+                    base_center.y + init_off[1],
+                    base_center.z,
+                ),
                 Visibility::Visible,
                 ctrl,
                 TitleSceneEntity,
                 TitleLogoSprite,
+                TitleTrimmedSprite { base_center },
             ))
             .id();
         title.logo_entity = Some(ent);
@@ -280,19 +291,29 @@ fn spawn_title_visuals(
             ..Default::default()
         },
     ];
-    if let Some((spr, ctrl)) =
-        load_sparrow_sprite(mods, asset_server, layouts, TITLE_GF_PATH, &gf_anims)
+    if let Some((spr, ctrl, size)) =
+        load_sparrow_sprite_with_size(mods, asset_server, layouts, TITLE_GF_PATH, &gf_anims)
     {
-        let pos = flixel_to_bevy_tl(SCREEN_WIDTH * 0.4, SCREEN_HEIGHT * 0.07, 1.0);
+        let base_center = flixel_to_bevy_tl(
+            SCREEN_WIDTH * 0.4 + size[0] * 0.5,
+            SCREEN_HEIGHT * 0.07 + size[1] * 0.5,
+            1.0,
+        );
+        let init_off = ctrl.current_frame_offset();
         let ent = commands
             .spawn((
                 spr,
-                Anchor::TOP_LEFT,
-                Transform::from_translation(pos),
+                Anchor::CENTER,
+                Transform::from_xyz(
+                    base_center.x + init_off[0],
+                    base_center.y + init_off[1],
+                    base_center.z,
+                ),
                 Visibility::Visible,
                 ctrl,
                 TitleSceneEntity,
                 TitleGfSprite,
+                TitleTrimmedSprite { base_center },
             ))
             .id();
         title.gf_entity = Some(ent);
@@ -308,7 +329,12 @@ fn spawn_title_visuals(
             .enumerate()
             .map(|(i, layout)| {
                 let img_rel = mods.to_asset_server_path(&dir.join(format!("spritemap{}.png", i + 1)));
-                let tex: Handle<Image> = asset_server.load(img_rel);
+                let tex: Handle<Image> =
+                    crate::play::characters::asset_cache::load_gpu_only_texture(
+                        &asset_server,
+                        img_rel,
+                        false,
+                    );
                 (tex, layouts.add(layout))
             })
             .collect();
@@ -400,7 +426,11 @@ fn spawn_title_visuals(
         let ng_srv = mods
             .resolve_asset_server_path(ng_path)
             .unwrap_or_else(|| ng_path.to_string());
-        let ng_tex: Handle<Image> = asset_server.load(ng_srv);
+        let ng_tex: Handle<Image> = crate::play::characters::asset_cache::load_gpu_only_texture(
+            &asset_server,
+            ng_srv,
+            false,
+        );
         let ng_ent = commands
             .spawn((
                 Sprite::from_image(ng_tex),
@@ -456,6 +486,8 @@ pub struct TitleQueries<'w, 's> {
         (
             &'static mut Sprite,
             &'static mut AnimationController,
+            &'static mut Transform,
+            &'static TitleTrimmedSprite,
             Option<&'static TitleLogoSprite>,
             Option<&'static TitleGfSprite>,
         ),
@@ -477,6 +509,7 @@ pub struct TitleQueries<'w, 's> {
         (
             Without<TitleLogoSprite>,
             Without<TitleGfSprite>,
+            Without<TitleTrimmedSprite>,
             Without<TitleNgSprite>,
             Without<IsDefaultUiCamera>,
         ),
@@ -505,6 +538,7 @@ pub fn tick_title_system(
     keys: Res<ButtonInput<KeyCode>>,
     controls: Res<Controls>,
     app_scene: Res<AppScene>,
+    quick_panel: Option<Res<crate::ui::QuickPanelState>>,
     mut shared: ResMut<MenuSharedState>,
     mut title: ResMut<TitleState>,
     mut exit: MessageWriter<AppExit>,
@@ -513,6 +547,7 @@ pub fn tick_title_system(
     if app_scene.current != ActiveScene::Title {
         if title.active {
             cleanup_title_scene(&mut commands, &mut title, &queries.scene_entities);
+            shared.request_heap_trim();
         }
         return;
     }
@@ -567,14 +602,6 @@ pub fn tick_title_system(
     if controls.just_pressed(&keys, Action::Back) {
         exit.write(AppExit::Success);
         return;
-    }
-
-    // Step logo & GF sprite animations
-    for (mut spr, mut ctrl, _, _) in &mut queries.logo_gf_q {
-        ctrl.update(dt, None);
-        if let Some(idx) = ctrl.current_atlas_index() {
-            set_atlas_index(&mut spr, idx);
-        }
     }
 
     // Beat conductor
@@ -705,7 +732,7 @@ pub fn tick_title_system(
 
         if title.skipped_intro {
             title.dance_left = !title.dance_left;
-            for (_, mut ctrl, is_logo, is_gf) in &mut queries.logo_gf_q {
+            for (_, mut ctrl, _, _, is_logo, is_gf) in &mut queries.logo_gf_q {
                 if is_logo.is_some() {
                     ctrl.play("bump", true, false, 0);
                 } else if is_gf.is_some() {
@@ -718,6 +745,22 @@ pub fn tick_title_system(
                 }
             }
         }
+    }
+
+    // Sync logo & GF atlas index + trim offsets atomically AFTER `step_animations` and beat-hit `play()`
+    // so sprite frame and position never desync by a frame (prevents GF leg shift/flicker).
+    for (mut spr, ctrl, mut tf, trimmed, _, _) in &mut queries.logo_gf_q {
+        if let Some(idx) = ctrl.current_atlas_index() {
+            set_atlas_index(&mut spr, idx);
+        }
+        let off = ctrl.current_frame_offset();
+        tf.translation.x = trimmed.base_center.x + off[0];
+        tf.translation.y = trimmed.base_center.y + off[1];
+        tf.rotation = if ctrl.current_frame_rotated() {
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+        } else {
+            Quat::IDENTITY
+        };
     }
 
     // Step & sync "Press Enter to Begin" AnimateAtlas
@@ -773,6 +816,10 @@ pub fn tick_title_system(
                 }
             }
         }
+    }
+
+    if quick_panel.is_some_and(|qp| qp.is_open()) {
+        return;
     }
 
     // Accept / Enter input
@@ -850,7 +897,9 @@ pub struct TitlePlugin;
 
 impl Plugin for TitlePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<TitleState>()
-            .add_systems(Update, tick_title_system);
+        app.init_resource::<TitleState>().add_systems(
+            Update,
+            tick_title_system.after(crate::animations::sprite::step_animations),
+        );
     }
 }

@@ -155,8 +155,21 @@ pub(super) fn execute_song_reload(
     for ent in reload_cleanup {
         commands.entity(ent).despawn();
     }
-    audio_res.audio.despawn_all(commands);
+    audio_res
+        .audio
+        .despawn_and_unload(commands, &mut audio_res.synced_songs);
     audio_res.sfx.preloaded_sounds.clear();
+    audio_res.sfx.miss_sounds.clear();
+    audio_res.sfx_cache.clear(&mut audio_res.pcm_sfx);
+    hud_texts.preloaded_icons.0.clear();
+    if let Some(tr) = scripts.preload.as_deref_mut() {
+        tr.clear();
+    }
+    commands.remove_resource::<super::super::stage::StageResource>();
+    commands.remove_resource::<super::super::characters::CharactersResource>();
+    commands.remove_resource::<super::super::notes::render::NoteskinAssets>();
+    commands.remove_resource::<super::super::hud::countdown::CountdownAssets>();
+    commands.remove_resource::<super::super::hud::popups::PopupAssets>();
 
     selection.song_id = song_id;
     if let Some(d) = diff_opt {
@@ -188,10 +201,15 @@ pub(super) fn execute_song_reload(
         bot_play_mode: state.is_bot_play_mode,
         minimal_mode: state.is_minimal_mode,
         downscroll: state.player_strumline.is_downscroll,
+        lazer_scoring: state.lazer_scoring,
         start_timestamp_ms: 0.0,
         playback_rate: state.playback_rate,
         ..default()
     });
+    next_state.score_hud_mode = state.score_hud_mode;
+    next_state.player_strumline.ghost_tap_enabled = state.player_strumline.ghost_tap_enabled;
+    next_state.conductor.global_offset_ms = state.conductor.global_offset_ms;
+    next_state.camera.zoom_camera_enabled = state.camera.zoom_camera_enabled;
     next_state.death_counter = prev_deaths;
     next_state.subtitle_default_config = prev_subtitle_defaults.clone();
     next_state.subtitle_config = prev_subtitle_defaults;
@@ -200,8 +218,8 @@ pub(super) fn execute_song_reload(
         next_state.status_message = err;
     }
     *state = next_state;
-    hud_texts.dialogue.queue_cleanup();
-    hud_texts.video.queue_cleanup();
+    hud_texts.dialogue.cleanup_now(commands);
+    hud_texts.video.cleanup_now(commands);
     audio_res.sync.was_countdown = state.is_in_countdown;
     audio_res.sync.was_paused = false;
 

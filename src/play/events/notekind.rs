@@ -227,7 +227,14 @@ fn push_notekind_script(
     if !out.seen_canon.insert(canon) {
         return;
     }
-    let (mod_id, rel_path) = resolve_script_origin(mods, &candidate);
+    let (mod_id, rel_path) = mods.mod_id_and_rel_for_path(&candidate);
+    if let Err(reason) = mods.mod_allows_script_extension(&mod_id, ext) {
+        bevy::log::warn!(
+            "Skipping notekind sidecar script {}: {reason}",
+            candidate.display()
+        );
+        return;
+    }
     if !out.seen_rel_paths.insert(rel_path.to_ascii_lowercase()) {
         return;
     }
@@ -246,23 +253,6 @@ fn push_notekind_script(
         scope: ScriptScope::NoteKind(kind.to_string()),
         priority: 0,
     });
-}
-
-fn resolve_script_origin(mods: &ModRegistry, candidate: &Path) -> (String, String) {
-    for m in &mods.mods {
-        if let Ok(rel) = candidate.strip_prefix(&m.root) {
-            return (
-                m.manifest.id.clone(),
-                rel.to_string_lossy().replace('\\', "/"),
-            );
-        }
-    }
-    let rel = candidate
-        .strip_prefix(&mods.assets_dir)
-        .unwrap_or(candidate)
-        .to_string_lossy()
-        .replace('\\', "/");
-    ("assets".to_string(), rel)
 }
 
 fn supported_ext_of(path: &Path, supported_exts: &[String]) -> Option<String> {

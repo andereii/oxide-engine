@@ -37,6 +37,23 @@ pub enum ScriptError {
     },
     #[error("no scripting backend registered for extension '.{0}'")]
     UnsupportedExtension(String),
+    #[error(
+        "cross-scripting is disallowed for mod '{mod_id}': expected '{expected}' but found '{found}' ({script_id})"
+    )]
+    CrossScriptingDisallowed {
+        script_id: String,
+        mod_id: String,
+        expected: String,
+        found: String,
+    },
+    #[error(
+        "mod '{mod_id}' must declare `scripting = \"{found}\"` in its manifest before loading scripts ({script_id})"
+    )]
+    UndeclaredScriptingLanguage {
+        script_id: String,
+        mod_id: String,
+        found: String,
+    },
     #[error("compile error in {loc}: {message}")]
     Compile {
         script_id: String,
@@ -141,4 +158,10 @@ pub trait ScriptBackend: Send + Sync {
     }
 
     fn invalidate_caches(&self) {}
+
+    /// Returns live garbage-collector heap usage in bytes when this backend uses a GC
+    /// and its runtime is currently active (e.g. LuaJIT), or `None` otherwise.
+    fn gc_memory_bytes(&self) -> Option<usize> {
+        None
+    }
 }

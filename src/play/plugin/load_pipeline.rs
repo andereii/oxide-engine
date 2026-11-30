@@ -63,8 +63,8 @@ pub(crate) struct PlayLoadPipeline {
 }
 
 impl PlayLoadPipeline {
-    fn reset_for_load(&mut self) {
-        self.step = PlayLoadStep::WaitLoadingUi;
+    pub(crate) fn clear(&mut self) {
+        self.step = PlayLoadStep::Idle;
         self.loaded_stage = None;
         self.pending_props.clear();
         self.total_props = 0;
@@ -73,6 +73,11 @@ impl PlayLoadPipeline {
         self.total_chars = 0;
         self.stage_script_source = None;
         self.char_script_sources.clear();
+    }
+
+    fn reset_for_load(&mut self) {
+        self.clear();
+        self.step = PlayLoadStep::WaitLoadingUi;
     }
 }
 
@@ -608,6 +613,8 @@ fn finish_or_poll_all(
         progress.total_assets,
     );
     if progress.is_complete() {
+        preload.clear();
+        crate::ui::menu_shared::trim_process_heap();
         loading_screen.set_progress(1.0);
         pipeline.step = PlayLoadStep::HoldComplete(0.35);
     }

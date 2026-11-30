@@ -4,7 +4,7 @@ use bevy::render::render_resource::TextureFormat;
 /// Converts black-keyed screen/additive splash sheets into luminance-derived alpha in-memory
 /// so Bevy's HUD `Sprite` pipeline renders them without black fringe boxes and without modifying
 /// source image files on disk.
-pub(super) fn convert_screen_image_to_alpha(img: &mut Image) {
+pub(crate) fn convert_screen_image_to_alpha(img: &mut Image) {
     let is_srgb = match img.texture_descriptor.format {
         TextureFormat::Rgba8UnormSrgb => true,
         TextureFormat::Rgba8Unorm => false,
@@ -18,7 +18,7 @@ pub(super) fn convert_screen_image_to_alpha(img: &mut Image) {
     }
 }
 
-pub(super) fn screen_pixel_to_alpha(pixel: &mut [u8], is_srgb: bool) {
+pub(crate) fn screen_pixel_to_alpha(pixel: &mut [u8], is_srgb: bool) {
     if pixel[3] == 0 {
         return;
     }

@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Serialize;
+
+use crate::play::notes::data::ScrollVelocityTimeline;
 
 use crate::utils::constants::{
     DEFAULT_BPM, DEFAULT_CAMERA_ZOOM, DEFAULT_DIFFICULTY, DEFAULT_VARIATION, HEALTH_STARTING,
@@ -50,8 +53,14 @@ pub struct ScriptStateSnapshot {
     pub shit: u32,
     pub hit_notes: u32,
     pub total_notes: u32,
+    pub accuracy_override: Option<f64>,
     pub note_count: usize,
     pub scroll_speed: f64,
+    pub opponent_scroll_speed: f64,
+    #[serde(skip)]
+    pub player_sv: Option<Arc<ScrollVelocityTimeline>>,
+    #[serde(skip)]
+    pub opponent_sv: Option<Arc<ScrollVelocityTimeline>>,
     pub playback_rate: f64,
     pub botplay: bool,
     pub downscroll: bool,
@@ -184,8 +193,12 @@ impl ScriptStateSnapshot {
             shit: 0,
             hit_notes: 0,
             total_notes: 0,
+            accuracy_override: None,
             note_count: 0,
             scroll_speed: 0.0,
+            opponent_scroll_speed: 0.0,
+            player_sv: None,
+            opponent_sv: None,
             playback_rate: 0.0,
             botplay: false,
             downscroll: false,
@@ -291,6 +304,9 @@ impl ScriptStateSnapshot {
 
     /// Accuracy percentage (`0.0..=100.0`) from judgement tallies and note count.
     pub fn accuracy(&self) -> f64 {
+        if let Some(acc) = self.accuracy_override {
+            return acc.clamp(0.0, 100.0);
+        }
         let weighted = f64::from(self.sick) * 1.0
             + f64::from(self.good) * 0.8
             + f64::from(self.bad) * 0.5

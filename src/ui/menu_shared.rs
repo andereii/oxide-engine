@@ -10,6 +10,11 @@ use crate::ui::SoundTrayState;
 use crate::utils::constants::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
 pub const MENU_BPM: f64 = 102.0;
+const MENU_SFX_PATHS: [&str; 3] = [
+    "ui/main-menu/scroll-menu.ogg",
+    "ui/main-menu/confirm-menu.ogg",
+    "ui/main-menu/cancel-menu.ogg",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ActiveScene {
@@ -30,10 +35,14 @@ pub struct PendingSongLaunch {
 
 use crate::play::hud::subtitles::{SubtitleConfig, SubtitleHighlightMode, SubtitleTemplate};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MenuGameplayOptions {
     pub downscroll: bool,
     pub ghost_tap: bool,
+    pub lazer_scoring: bool,
+    pub score_hud_mode: crate::core::preferences::ScoreHudMode,
+    pub global_offset: i32,
+    pub zoom_camera: bool,
     pub botplay: bool,
     pub practice_mode: bool,
     pub no_shaders: bool,
@@ -41,6 +50,25 @@ pub struct MenuGameplayOptions {
     pub subtitle_highlight: SubtitleHighlightMode,
     /// 0 = none (""), 1 = "...", 2 = "♪"
     pub subtitle_idle_preset: usize,
+}
+
+impl Default for MenuGameplayOptions {
+    fn default() -> Self {
+        Self {
+            downscroll: false,
+            ghost_tap: true,
+            lazer_scoring: false,
+            score_hud_mode: crate::core::preferences::ScoreHudMode::VSlice,
+            global_offset: 0,
+            zoom_camera: true,
+            botplay: false,
+            practice_mode: false,
+            no_shaders: false,
+            subtitle_template: SubtitleTemplate::default(),
+            subtitle_highlight: SubtitleHighlightMode::default(),
+            subtitle_idle_preset: 0,
+        }
+    }
 }
 
 impl MenuGameplayOptions {
@@ -130,6 +158,47 @@ pub struct MenuSharedState {
     pub fade_out_dur_s: f32,
     pub pending_scene: Option<ActiveScene>,
     pub pending_fade_in_black: bool,
+    menu_sfx_cache: Vec<Handle<AudioSource>>,
+    pending_heap_trim_frames: u8,
+}
+
+/// Tunes glibc's allocator on Linux at startup (before Bevy spawns worker threads) to prevent
+/// per-thread 64 MB arena bloat and ensure large decoded PNG/OGG buffers (>128 KB) are `munmap`'d
+/// directly back to the OS as soon as they are dropped.
+pub fn configure_process_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // SAFETY: `mallopt` with `M_ARENA_MAX` and `M_MMAP_THRESHOLD` is a standard glibc tuning
+        // call that only adjusts internal allocation heuristics; calling it at startup before
+        // worker threads spawn is safe and does not invalidate any memory.
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, 2);
+            let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        }
+    }
+}
+
+/// Returns unused freed heap arenas to the OS on glibc/Linux so RSS accurately drops after
+/// heavy scene or menu asset unloads.
+pub fn trim_process_heap() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc `malloc_trim(0)` is thread-safe and only releases free heap pages back
+        // to the kernel via `madvise(MADV_DONTNEED)` without invalidating any live allocations.
+        unsafe { malloc_trim(0) != 0 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
 }
 
 impl MenuSharedState {
@@ -160,6 +229,7 @@ impl MenuSharedState {
                     ..default()
                 },
                 MenuMusicAudio,
+                crate::ui::soundtray::SelfManagedVolume,
             ))
             .id();
         self.music_entity = Some(ent);
@@ -189,6 +259,27 @@ impl MenuSharedState {
         self.pending_scene = Some(target);
         self.fade_out_dur_s = duration_s.max(0.01);
         self.fade_out_timer_s = self.fade_out_dur_s;
+    }
+
+    /// Schedules a deferred heap trim after Bevy completes queued despawns and unused-asset drops.
+    pub fn request_heap_trim(&mut self) {
+        self.pending_heap_trim_frames = self.pending_heap_trim_frames.max(3);
+    }
+
+    fn ensure_menu_sfx_cached(&mut self, mods: &ModRegistry, asset_server: &AssetServer) {
+        if !self.menu_sfx_cache.is_empty() {
+            return;
+        }
+        for rel_path in MENU_SFX_PATHS {
+            let srv = mods
+                .resolve_asset_server_path(rel_path)
+                .unwrap_or_else(|| rel_path.to_string());
+            self.menu_sfx_cache.push(asset_server.load(srv));
+        }
+    }
+
+    pub fn clear_menu_sfx_cache(&mut self) {
+        self.menu_sfx_cache.clear();
     }
 }
 
@@ -235,11 +326,40 @@ pub fn load_sparrow_sprite(
     rel_path: &str,
     anims: &[BaseAnimationData],
 ) -> Option<(Sprite, AnimationController)> {
+    let (sprite, controller, _) =
+        load_sparrow_sprite_with_size(mods, asset_server, layouts, rel_path, anims)?;
+    Some((sprite, controller))
+}
+
+/// Loads a Sparrow sprite along with its untrimmed `[frame_width, frame_height]` so callers
+/// using `Anchor::CENTER` + `current_frame_offset()` can position it from Flixel top-left coords.
+pub fn load_sparrow_sprite_with_size(
+    mods: &ModRegistry,
+    asset_server: &AssetServer,
+    layouts: &mut Assets<TextureAtlasLayout>,
+    rel_path: &str,
+    anims: &[BaseAnimationData],
+) -> Option<(Sprite, AnimationController, [f32; 2])> {
     let img_path = mods
         .resolve_file(rel_path)
         .or_else(|| mods.resolve_file(&format!("{rel_path}.png")))?;
     let xml_path = img_path.with_extension("xml");
     let atlas = SparrowAtlas::from_file(&xml_path).ok()?;
+    let untrimmed_size = atlas
+        .frames
+        .first()
+        .map(|f| {
+            let (uw, uh) = if f.rotated {
+                (f.height, f.width)
+            } else {
+                (f.width, f.height)
+            };
+            [
+                f.frame_width.max(uw) as f32,
+                f.frame_height.max(uh) as f32,
+            ]
+        })
+        .unwrap_or([0.0, 0.0]);
     let (layout, indices) = atlas.build_layout();
     let mut controller = AnimationController::default();
     add_sparrow_animations(&atlas, &indices, &mut controller, anims);
@@ -249,7 +369,11 @@ pub fn load_sparrow_sprite(
         controller.play(&first.name, true, false, 0);
     }
     let initial_idx = controller.current_atlas_index().unwrap_or(0);
-    let tex = asset_server.load(mods.to_asset_server_path(&img_path));
+    let tex = crate::play::characters::asset_cache::load_gpu_only_texture(
+        asset_server,
+        mods.to_asset_server_path(&img_path),
+        false,
+    );
     let sprite = Sprite::from_atlas_image(
         tex,
         TextureAtlas {
@@ -257,32 +381,51 @@ pub fn load_sparrow_sprite(
             index: initial_idx,
         },
     );
-    Some((sprite, controller))
+    Some((sprite, controller, untrimmed_size))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn tick_menu_shared_system(
     time: Res<Time>,
     mut commands: Commands,
+    mods: Option<Res<ModRegistry>>,
+    asset_server: Option<Res<AssetServer>>,
     sound_tray: Option<Res<SoundTrayState>>,
+    preferences: Option<Res<crate::core::preferences::UserPreferences>>,
     mut app_scene: ResMut<AppScene>,
     mut shared: ResMut<MenuSharedState>,
     mut sinks: Query<&mut AudioSink, With<MenuMusicAudio>>,
     mut flashes: Query<(&mut Sprite, &mut Visibility, &mut Transform), With<MenuFlashVisual>>,
     cams: Query<&Transform, (With<Camera2d>, With<IsDefaultUiCamera>, Without<MenuFlashVisual>)>,
 ) {
+    if shared.pending_heap_trim_frames > 0 {
+        shared.pending_heap_trim_frames -= 1;
+        if shared.pending_heap_trim_frames == 0 {
+            let _ = trim_process_heap();
+        }
+    }
+    if app_scene.current != ActiveScene::Play {
+        if let (Some(mods), Some(asset_server)) = (mods.as_deref(), asset_server.as_deref()) {
+            shared.ensure_menu_sfx_cached(mods, asset_server);
+        }
+    } else if !shared.menu_sfx_cache.is_empty() {
+        shared.clear_menu_sfx_cache();
+    }
     let dt = time.delta_secs().min(0.1);
     let master_vol = sound_tray
         .as_deref()
-        .map_or(1.0_f32, |st| st.effective_volume());
+        .map_or(1.0_f32, |st| st.effective_volume_with_focus());
 
     if shared.music_entity.is_some() {
         shared.elapsed_s += f64::from(dt);
         if shared.music_volume < shared.target_volume {
             shared.music_volume = (shared.music_volume + shared.fade_rate * dt).min(shared.target_volume);
         }
+        let desired = (shared.music_volume * master_vol).max(0.0);
         for mut sink in &mut sinks {
-            sink.set_volume(Volume::Linear(shared.music_volume * master_vol));
+            if (sink.volume().to_linear() - desired).abs() > 1e-4 {
+                sink.set_volume(Volume::Linear(desired));
+            }
         }
     }
 
@@ -332,7 +475,15 @@ pub fn tick_menu_shared_system(
         }
     } else if shared.flash_timer_s > 0.0 {
         shared.flash_timer_s = (shared.flash_timer_s - dt).max(0.0);
-        let a = (shared.flash_timer_s / shared.flash_dur_s.max(0.01)).clamp(0.0, 1.0);
+        let flash_scale = if preferences
+            .as_deref()
+            .is_none_or(|p| p.snapshot().flashing_lights)
+        {
+            1.0
+        } else {
+            0.25
+        };
+        let a = ((shared.flash_timer_s / shared.flash_dur_s.max(0.01)) * flash_scale).clamp(0.0, 1.0);
         let c = shared.flash_color;
         overlay_color = Some(Color::srgba(c[0], c[1], c[2], a));
     }

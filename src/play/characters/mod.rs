@@ -1,4 +1,4 @@
-mod asset_cache;
+pub(crate) mod asset_cache;
 pub mod behavior;
 pub mod loader;
 pub mod schema;

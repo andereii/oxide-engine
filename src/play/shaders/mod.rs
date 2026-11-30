@@ -7,7 +7,7 @@ pub mod systems;
 use bevy::asset::embedded_asset;
 use bevy::core_pipeline::fullscreen_material::FullscreenMaterialPlugin;
 use bevy::prelude::*;
-use bevy::sprite_render::SpriteMaterialPlugin;
+use bevy::sprite_render::{SpriteMaterial, SpriteMaterialPlugin};
 
 use crate::play::characters::sync_characters;
 use crate::play::stage::sync_stage_props;
@@ -16,8 +16,9 @@ use material::FunkinSpriteMaterial;
 use rain_post::RainCameraEffect;
 use stage_blend_post::StageBlendPostPlugin;
 use systems::{
-    PendingShaderCommands, StageShaderRuntime, attach_stage_and_character_shaders,
-    ensure_character_composite_rt, sync_stage_blend_post, update_stage_shaders,
+    ManagedSpriteShader, PendingShaderCommands, StageShaderRuntime,
+    attach_stage_and_character_shaders, ensure_character_composite_rt, sync_stage_blend_post,
+    update_stage_shaders,
 };
 
 pub struct FunkinShadersPlugin {
@@ -56,13 +57,77 @@ fn drain_disabled_shader_queues(
     }
 }
 
+type ExitShaderCamerasQuery<'w, 's> = Query<
+    'w,
+    's,
+    Entity,
+    (
+        With<Camera2d>,
+        With<IsDefaultUiCamera>,
+        Or<(
+            With<RainCameraEffect>,
+            With<stage_blend_post::StageBlendPostUniform>,
+            With<stage_blend_post::StageBlendPostImages>,
+        )>,
+    ),
+>;
+
+fn cleanup_stage_shaders_when_exited(
+    mut commands: Commands,
+    mut pending_cmds: ResMut<PendingShaderCommands>,
+    mut runtime: ResMut<StageShaderRuntime>,
+    managed: Query<Entity, With<ManagedSpriteShader>>,
+    overlays: Query<Entity, With<stage_blend_post::StagePostOverlayProp>>,
+    cameras: ExitShaderCamerasQuery,
+) {
+    if !runtime.attached
+        && runtime.rain_spec.is_none()
+        && runtime.stage_id.is_empty()
+        && runtime.song_id.is_empty()
+        && pending_cmds.0.is_empty()
+        && cameras.is_empty()
+        && managed.is_empty()
+        && overlays.is_empty()
+    {
+        return;
+    }
+    pending_cmds.0.clear();
+    runtime.attached = false;
+    runtime.reset_for_stage("", "");
+    for cam_entity in &cameras {
+        commands.entity(cam_entity).remove::<(
+            RainCameraEffect,
+            stage_blend_post::StageBlendPostUniform,
+            stage_blend_post::StageBlendPostImages,
+        )>();
+    }
+    for ent in &overlays {
+        commands
+            .entity(ent)
+            .remove::<stage_blend_post::StagePostOverlayProp>();
+    }
+    for ent in &managed {
+        commands
+            .entity(ent)
+            .remove::<(SpriteMaterial<FunkinSpriteMaterial>, ManagedSpriteShader)>();
+    }
+}
+
 impl Plugin for FunkinShadersPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PendingShaderCommands>()
             .init_resource::<StageShaderRuntime>();
 
         if !self.enabled {
-            app.add_systems(Update, drain_disabled_shader_queues.run_if(crate::ui::in_play_scene));
+            app.add_systems(
+                Update,
+                (
+                    drain_disabled_shader_queues
+                        .run_if(crate::ui::in_play_scene)
+                        .run_if(crate::play::plugin::play_not_paused),
+                    cleanup_stage_shaders_when_exited.run_if(not(crate::ui::in_play_scene)),
+                ),
+            );
             return;
         }
 
@@ -78,15 +143,19 @@ impl Plugin for FunkinShadersPlugin {
         .add_systems(
             Update,
             (
-                attach_stage_and_character_shaders,
-                ApplyDeferred,
-                update_stage_shaders,
-                sync_stage_blend_post,
-            )
-                .chain()
-                .after(sync_stage_props)
-                .after(sync_characters)
-                .run_if(crate::ui::in_play_scene),
+                (
+                    attach_stage_and_character_shaders,
+                    ApplyDeferred,
+                    update_stage_shaders,
+                    sync_stage_blend_post,
+                )
+                    .chain()
+                    .after(sync_stage_props)
+                    .after(sync_characters)
+                    .run_if(crate::ui::in_play_scene)
+                    .run_if(crate::play::plugin::play_not_paused),
+                cleanup_stage_shaders_when_exited.run_if(not(crate::ui::in_play_scene)),
+            ),
         );
     }
 }

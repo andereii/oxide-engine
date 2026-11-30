@@ -319,11 +319,23 @@ fn api_char_underlay(ctx: &mut ScriptContext, args: &[ScriptValue]) -> Result<Sc
     } else {
         -1
     };
+    let flip_y = if args.len() >= 6 {
+        arg_bool(args, 5)?
+    } else {
+        false
+    };
+    let alpha = if args.len() >= 7 {
+        Some(arg_f32(args, 6)?.clamp(0.0, 1.0))
+    } else {
+        None
+    };
     ctx.commands.push(ScriptCommand::SetCharUnderlay {
         target: arg_str(args, 0)?.to_string(),
         char_id: arg_str(args, 1)?.to_string(),
         offset,
         z_offset,
+        flip_y,
+        alpha,
     });
     Ok(ScriptValue::Null)
 }
@@ -457,7 +469,7 @@ pub(crate) fn api_entries() -> Vec<ScriptApiEntry> {
         ScriptApiEntry::new(&["swap_char"], &[2], api_swap_char),
         ScriptApiEntry::new(&["char_trail"], &[5, 6], api_char_trail),
         ScriptApiEntry::new(&["clear_char_trail"], &[1], api_clear_char_trail),
-        ScriptApiEntry::new(&["char_underlay"], &[2, 4, 5], api_char_underlay),
+        ScriptApiEntry::new(&["char_underlay"], &[2, 4, 5, 6, 7], api_char_underlay),
         ScriptApiEntry::new(&["clear_char_underlay"], &[1], api_clear_char_underlay),
         ScriptApiEntry::new(&["char_spawn"], &[5, 7], api_char_spawn),
         ScriptApiEntry::new(&["char_sing_type", "char_role"], &[2], api_char_sing_type),

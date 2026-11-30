@@ -245,6 +245,7 @@ fn deaths_label(mode: PauseMode, death_counter: u32) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_pause_subscene(
     mut commands: Commands,
+    app_scene: Option<Res<crate::ui::AppScene>>,
     state: Res<PlayState>,
     mods: Option<Res<ModRegistry>>,
     asset_server: Res<AssetServer>,
@@ -252,15 +253,29 @@ pub(super) fn sync_pause_subscene(
     mut font_cache: ResMut<AlphabetFontCache>,
     mut pause: ResMut<PauseSubSceneState>,
     entities: Query<Entity, With<PauseSubSceneEntity>>,
+    mut pause_cameras: Query<(Entity, &mut Camera), With<PauseOverlayCamera>>,
     menu_entries: Query<Entity, With<PauseMenuEntryVisual>>,
     mut meta_texts: Query<(&PauseMetadataItem, &mut Text2d, &mut Visibility)>,
 ) {
+    let in_play = app_scene
+        .as_deref()
+        .is_none_or(|s| s.current == crate::ui::ActiveScene::Play);
+
     let PlayPhase::Paused(requested_mode) = state.phase else {
         if pause.active {
             for ent in &entities {
                 commands.entity(ent).despawn();
             }
+            for (_, mut cam) in &mut pause_cameras {
+                cam.is_active = false;
+            }
             *pause = PauseSubSceneState::default();
+            let _ = crate::ui::menu_shared::trim_process_heap();
+        }
+        if !in_play {
+            for (ent, _) in &pause_cameras {
+                commands.entity(ent).despawn();
+            }
         }
         return;
     };
@@ -291,18 +306,21 @@ pub(super) fn sync_pause_subscene(
 
         let layer = pause_render_layer();
 
-        commands.spawn((
-            Camera2d,
-            Camera {
-                order: PAUSE_CAMERA_ORDER,
-                clear_color: ClearColorConfig::None,
-                ..default()
-            },
-            Msaa::Off,
-            layer.clone(),
-            PauseOverlayCamera,
-            PauseSubSceneEntity,
-        ));
+        if let Some((_, mut cam)) = pause_cameras.iter_mut().next() {
+            cam.is_active = true;
+        } else {
+            commands.spawn((
+                Camera2d,
+                Camera {
+                    order: PAUSE_CAMERA_ORDER,
+                    clear_color: ClearColorConfig::None,
+                    ..default()
+                },
+                Msaa::Off,
+                layer.clone(),
+                PauseOverlayCamera,
+            ));
+        }
 
         commands.spawn((
             Sprite::from_color(
@@ -328,6 +346,7 @@ pub(super) fn sync_pause_subscene(
                 fade_elapsed_s: 0.0,
                 random_seek_done: false,
             },
+            crate::ui::soundtray::SelfManagedVolume,
             PauseSubSceneEntity,
         ));
 
@@ -636,6 +655,7 @@ pub(super) fn animate_pause_subscene(
     time: Res<Time>,
     windows: Query<&Window, With<PrimaryWindow>>,
     audio_sources: Res<Assets<AudioSource>>,
+    sound_tray: Option<Res<crate::ui::SoundTrayState>>,
     mut pause: ResMut<PauseSubSceneState>,
     mut bg_query: Query<&mut Sprite, With<PauseBackgroundVisual>>,
     mut meta_query: Query<
@@ -731,11 +751,17 @@ pub(super) fn animate_pause_subscene(
         if *vis != menu_vis {
             *vis = menu_vis;
         }
-        entry.tween_elapsed_s = (entry.tween_elapsed_s + dt).min(MENU_TWEEN_DURATION_S);
-        let eased = EaseKind::QuartOut.eval(f64::from(entry.tween_elapsed_s / MENU_TWEEN_DURATION_S)) as f32;
-        entry.current_x_flx = entry.start_x_flx + (entry.target_x_flx - entry.start_x_flx) * eased;
-        entry.current_y_flx = entry.start_y_flx + (entry.target_y_flx - entry.start_y_flx) * eased;
-        tf.translation = flx_to_world(entry.current_x_flx, entry.current_y_flx, PAUSE_MENU_Z);
+        if entry.tween_elapsed_s < MENU_TWEEN_DURATION_S {
+            entry.tween_elapsed_s = (entry.tween_elapsed_s + dt).min(MENU_TWEEN_DURATION_S);
+            let eased =
+                EaseKind::QuartOut.eval(f64::from(entry.tween_elapsed_s / MENU_TWEEN_DURATION_S))
+                    as f32;
+            entry.current_x_flx =
+                entry.start_x_flx + (entry.target_x_flx - entry.start_x_flx) * eased;
+            entry.current_y_flx =
+                entry.start_y_flx + (entry.target_y_flx - entry.start_y_flx) * eased;
+            tf.translation = flx_to_world(entry.current_x_flx, entry.current_y_flx, PAUSE_MENU_Z);
+        }
         set_alphabet_text_alpha(ent, entry.alpha, &mut alpha_texts, &mut alpha_chars);
     }
 
@@ -743,6 +769,9 @@ pub(super) fn animate_pause_subscene(
     let is_focused = windows.iter().next().map(|w| w.focused).unwrap_or(true);
     let focus_changed = is_focused != pause.music_was_focused;
     pause.music_was_focused = is_focused;
+    let master_vol = sound_tray
+        .as_deref()
+        .map_or(1.0_f32, |st| st.effective_volume_with_focus());
 
     for (player, mut music, mut sink) in &mut music_query {
         if !music.random_seek_done
@@ -764,8 +793,11 @@ pub(super) fn animate_pause_subscene(
 
         if music.fade_elapsed_s < MUSIC_FADE_IN_TIME_S {
             music.fade_elapsed_s = (music.fade_elapsed_s + dt).min(MUSIC_FADE_IN_TIME_S);
-            let vol = MUSIC_FINAL_VOLUME * (music.fade_elapsed_s / MUSIC_FADE_IN_TIME_S);
-            sink.set_volume(Volume::Linear(vol));
+        }
+        let base_vol = MUSIC_FINAL_VOLUME * (music.fade_elapsed_s / MUSIC_FADE_IN_TIME_S);
+        let desired = (base_vol * master_vol).max(0.0);
+        if (sink.volume().to_linear() - desired).abs() > 1e-4 {
+            sink.set_volume(Volume::Linear(desired));
         }
     }
 }

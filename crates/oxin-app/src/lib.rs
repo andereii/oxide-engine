@@ -9,7 +9,10 @@ use bevy::window::{MonitorSelection, PresentMode, WindowPosition};
 use bevy::winit::WinitSettings;
 
 mod fps_counter;
+mod text2d_shadow_fix;
+pub use fps_counter::{DebugDisplayConfig, DebugDisplayMetrics, DebugDisplayMode};
 use fps_counter::FpsCounterPlugin;
+use text2d_shadow_fix::Text2dShadowOrderPlugin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderBackend {
@@ -27,6 +30,8 @@ pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub vsync: bool,
+    pub present_mode: Option<PresentMode>,
+    pub fullscreen: bool,
     pub render_backend: RenderBackend,
     pub assets_dir: Option<PathBuf>,
     pub mods_dir: Option<PathBuf>,
@@ -39,6 +44,8 @@ impl Default for WindowConfig {
             width: 1280,
             height: 720,
             vsync: false,
+            present_mode: None,
+            fullscreen: false,
             render_backend: RenderBackend::Auto,
             assets_dir: None,
             mods_dir: None,
@@ -105,10 +112,15 @@ pub fn resolve_mods_dir() -> PathBuf {
 
 pub fn build_app(config: WindowConfig) -> App {
     let mut app = App::new();
-    let present_mode = if config.vsync {
+    let present_mode = config.present_mode.unwrap_or(if config.vsync {
         PresentMode::AutoVsync
     } else {
         PresentMode::AutoNoVsync
+    });
+    let window_mode = if config.fullscreen {
+        bevy::window::WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
+    } else {
+        bevy::window::WindowMode::Windowed
     };
     let assets_path = config
         .assets_dir
@@ -144,6 +156,7 @@ pub fn build_app(config: WindowConfig) -> App {
                         title: config.title,
                         resolution: (config.width, config.height).into(),
                         position: WindowPosition::Centered(MonitorSelection::Primary),
+                        mode: window_mode,
                         present_mode,
                         ..default()
                     }),
@@ -151,7 +164,7 @@ pub fn build_app(config: WindowConfig) -> App {
                 })
                 .disable::<bevy::gilrs::GilrsPlugin>(),
         )
-        .add_plugins(FpsCounterPlugin)
+        .add_plugins((FpsCounterPlugin, Text2dShadowOrderPlugin))
         .add_systems(Startup, spawn_main_camera);
 
     if !config.vsync {

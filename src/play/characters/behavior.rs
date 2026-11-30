@@ -132,11 +132,14 @@ impl CharacterTrailState {
     }
 }
 
-/// Mirrors a primary character's animation and pose in a backing Z layer (used by `-dark` overlays).
+/// Mirrors a primary character's animation and pose in a backing Z layer
+/// (used by `-dark` overlays and script-driven character mirrors/reflections).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CharacterUnderlayConfig {
     pub parent_role: CharacterRole,
     pub offset: [f32; 2],
+    pub flip_y: bool,
+    pub fixed_alpha: Option<f32>,
 }
 
 /// Fallback offscreen render-target side length (px) when composite bounds are unavailable.
@@ -564,41 +567,4 @@ pub fn find_count_animations(controller: &AnimationController, prefix: &str) -> 
         .collect();
     nums.sort_unstable();
     nums
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        COMPOSITE_RT_MAX_SIZE, COMPOSITE_RT_MIN_SIZE, COMPOSITE_RT_SIZE,
-        compute_composite_rt_dimensions,
-    };
-
-    #[test]
-    fn composite_rt_dimensions_fall_back_on_invalid_bounds() {
-        assert_eq!(
-            compute_composite_rt_dimensions([0.0, -5.0], [f32::NAN, f32::INFINITY]),
-            [COMPOSITE_RT_SIZE, COMPOSITE_RT_SIZE]
-        );
-    }
-
-    #[test]
-    fn composite_rt_dimensions_clamp_between_min_and_max() {
-        assert_eq!(
-            compute_composite_rt_dimensions([120.0, 200.0], [150.0, 220.0]),
-            [COMPOSITE_RT_MIN_SIZE, COMPOSITE_RT_MIN_SIZE]
-        );
-        assert_eq!(
-            compute_composite_rt_dimensions([2200.0, 1900.0], [2400.0, 2100.0]),
-            [COMPOSITE_RT_MAX_SIZE, COMPOSITE_RT_MAX_SIZE]
-        );
-    }
-
-    #[test]
-    fn composite_rt_dimensions_account_for_larger_clip_bounds_and_padding() {
-        // ref = 500, max_clip = 700 -> symmetric extent = 2*700 - 500 = 900 (+ 128 pad = 1028)
-        assert_eq!(
-            compute_composite_rt_dimensions([500.0, 600.0], [700.0, 600.0]),
-            [1028, 728]
-        );
-    }
 }

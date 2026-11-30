@@ -1,6 +1,6 @@
 use crate::play::hud::judgement::Judgement;
 use crate::play::hud::popups::PopupEvent;
-use crate::scripting::{ScriptCommand, TweenProp};
+use crate::scripting::{ScrollVelocityPoint, ScriptCommand, TweenProp};
 use crate::utils::constants::KEY_COUNT;
 use crate::utils::easing::EaseKind;
 
@@ -9,7 +9,7 @@ use super::super::notes::data::NoteDirection;
 use super::super::notes::strum::{ReceptorState, Strumline};
 use super::super::playlist::PlayStatePlaylist;
 use super::super::scene::PlayState;
-use super::super::types::PauseMode;
+use super::super::types::{PauseMode, SongEventData};
 
 fn parse_judgement(raw: &str) -> Option<Judgement> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -60,6 +60,85 @@ fn mutate_strumline_note(
         strum.next_note_index = 0;
     }
     true
+}
+
+fn parse_strumline_side(side: &str) -> (bool, bool, &'static str) {
+    match side.trim().to_ascii_lowercase().as_str() {
+        "player" | "ply" | "bf" | "boyfriend" | "p1" | "0" => (true, false, "player"),
+        "opponent" | "opp" | "dad" | "p2" | "1" => (false, true, "opponent"),
+        _ => (true, true, "both"),
+    }
+}
+
+fn remove_sv_events_for_side<F>(events: &mut Vec<SongEventData>, norm_side: &str, mut matches_pred: F)
+where
+    F: FnMut(&SongEventData) -> bool,
+{
+    let mut i = 0;
+    while i < events.len() {
+        let ev = &mut events[i];
+        if ev.kind == "ScrollVelocity" && matches_pred(ev) {
+            let target = ev.strumline_target.trim().to_ascii_lowercase();
+            let is_both = matches!(target.as_str(), "" | "both" | "all");
+            if norm_side == "both" {
+                events.remove(i);
+                continue;
+            } else if is_both {
+                ev.strumline_target = if norm_side == "player" {
+                    "opponent".to_string()
+                } else {
+                    "player".to_string()
+                };
+            } else {
+                let (_, _, ev_side) = parse_strumline_side(&target);
+                if ev_side == norm_side {
+                    events.remove(i);
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn sv_point_to_event(p: &ScrollVelocityPoint, norm_side: &str) -> SongEventData {
+    let time_ms = p.time_ms.max(0.0);
+    let mut raw = serde_json::Map::new();
+    if let Some(v) = p.velocity {
+        raw.insert("velocity".to_string(), serde_json::json!(v));
+    }
+    if let Some(sv) = p.start_velocity {
+        raw.insert("startVelocity".to_string(), serde_json::json!(sv));
+        raw.insert("useStart".to_string(), serde_json::json!(true));
+    }
+    if let Some(j) = p.jump_ms {
+        raw.insert("jump".to_string(), serde_json::json!(j));
+    }
+    if p.duration_s > 0.0 {
+        raw.insert("durationMs".to_string(), serde_json::json!(p.duration_s * 1000.0));
+    } else if let Some(steps) = p.duration_steps {
+        raw.insert("duration".to_string(), serde_json::json!(steps));
+    }
+    raw.insert("ease".to_string(), serde_json::json!(p.ease));
+    raw.insert("easeDir".to_string(), serde_json::json!(p.ease_dir));
+    raw.insert("strumline".to_string(), serde_json::json!(norm_side));
+
+    SongEventData {
+        time_ms,
+        kind: "ScrollVelocity".to_string(),
+        triggered: true,
+        duration_s: p.duration_s.max(0.0),
+        duration_steps: p.duration_steps,
+        scroll_velocity: p.velocity,
+        start_velocity: p.start_velocity,
+        jump_ms: p.jump_ms,
+        use_start: p.start_velocity.is_some(),
+        ease: p.ease.clone(),
+        ease_dir: p.ease_dir.clone(),
+        strumline_target: norm_side.to_string(),
+        raw_value: serde_json::Value::Object(raw),
+        ..Default::default()
+    }
 }
 
 impl PlayState {
@@ -132,9 +211,42 @@ impl PlayState {
                 self.tween_camera_to_position_eased(*x, *y, *duration_s, parsed);
                 true
             }
-            ScriptCommand::TweenScrollSpeed { target, duration_s, ease } => {
+            ScriptCommand::SetScrollSpeed { target, side } => {
+                let (apply_player, apply_opponent, _) = parse_strumline_side(side);
+                self.tween_scroll_speed_eased(*target, 0.0, None, None, apply_player, apply_opponent);
+                true
+            }
+            ScriptCommand::TweenScrollSpeed { target, duration_s, ease, side } => {
                 let parsed = EaseKind::from_name(ease, "");
-                self.tween_scroll_speed_eased(*target, *duration_s, parsed, None, true, true);
+                let (apply_player, apply_opponent, _) = parse_strumline_side(side);
+                self.tween_scroll_speed_eased(*target, *duration_s, parsed, None, apply_player, apply_opponent);
+                true
+            }
+            ScriptCommand::AddScrollVelocity { point, side, replace_same_time } => {
+                let (_, _, norm_side) = parse_strumline_side(side);
+                let t = point.time_ms.max(0.0);
+                if *replace_same_time {
+                    remove_sv_events_for_side(&mut self.song_events, norm_side, |e| {
+                        (e.time_ms - t).abs() < 1e-4 && e.jump_ms.is_none()
+                    });
+                }
+                self.song_events.push(sv_point_to_event(point, norm_side));
+                self.rebuild_scroll_velocities();
+                true
+            }
+            ScriptCommand::SetScrollVelocities { entries, side } => {
+                let (_, _, norm_side) = parse_strumline_side(side);
+                remove_sv_events_for_side(&mut self.song_events, norm_side, |_| true);
+                for p in entries {
+                    self.song_events.push(sv_point_to_event(p, norm_side));
+                }
+                self.rebuild_scroll_velocities();
+                true
+            }
+            ScriptCommand::ClearScrollVelocities { side } => {
+                let (_, _, norm_side) = parse_strumline_side(side);
+                remove_sv_events_for_side(&mut self.song_events, norm_side, |_| true);
+                self.rebuild_scroll_velocities();
                 true
             }
             ScriptCommand::FocusCameraTarget(target) => {
@@ -411,7 +523,11 @@ impl PlayState {
                     name.clone(),
                     value.clone(),
                 );
+                let rebuild_sv = ev.kind == "ScrollVelocity";
                 self.song_events.push(ev);
+                if rebuild_sv {
+                    self.rebuild_scroll_velocities();
+                }
                 true
             }
             ScriptCommand::EndSong => {

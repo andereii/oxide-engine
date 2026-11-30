@@ -10,16 +10,26 @@ use bevy::prelude::{App, Asset, AssetId, Assets, Handle, Plugin, Resource, TypeP
 
 use super::sound::TrackRole;
 
-/// Decoded interleaved floating-point PCM buffer with channel count and sample rate.
+#[inline]
+fn f32_to_i16(s: f32) -> i16 {
+    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+#[inline]
+fn i16_to_f32(s: i16) -> f32 {
+    f32::from(s) * (1.0 / 32768.0)
+}
+
+/// Decoded interleaved 16-bit PCM buffer with channel count and sample rate (50% less RAM than `f32`).
 #[derive(Clone, Debug)]
 pub struct PcmBuffer {
-    pub samples: Arc<[f32]>,
+    pub samples: Arc<[i16]>,
     pub channels: ChannelCount,
     pub sample_rate: SampleRate,
 }
 
 impl PcmBuffer {
-    /// Decodes an [`AudioSource`] completely into interleaved `f32` PCM samples.
+    /// Decodes an [`AudioSource`] completely into interleaved `i16` PCM samples.
     pub fn decode_from_audio_source(src: &AudioSource) -> Option<Self> {
         if src.bytes.is_empty() {
             return None;
@@ -27,13 +37,14 @@ impl PcmBuffer {
         let decoder = src.decoder();
         let channels = decoder.channels();
         let sample_rate = decoder.sample_rate();
-        let mut samples: Vec<f32> = decoder.collect();
+        let mut samples: Vec<i16> = decoder.map(f32_to_i16).collect();
         let ch = usize::from(channels.get());
         let aligned_len = samples.len() - (samples.len() % ch);
         samples.truncate(aligned_len);
         if samples.is_empty() {
             return None;
         }
+        samples.shrink_to_fit();
         Some(Self {
             samples: Arc::from(samples),
             channels,
@@ -42,7 +53,7 @@ impl PcmBuffer {
     }
 }
 
-/// Converts `buf` into interleaved PCM matching `target_channels` and `target_rate`.
+/// Converts `buf` into interleaved `i16` PCM matching `target_channels` and `target_rate`.
 ///
 /// Supports arbitrary channel counts (`1 -> N`, `N -> 1`, `N -> M`) and performs
 /// linear resampling when `buf.sample_rate != target_rate`.
@@ -50,7 +61,7 @@ pub fn normalize_pcm(
     buf: &PcmBuffer,
     target_channels: ChannelCount,
     target_rate: SampleRate,
-) -> Arc<[f32]> {
+) -> Arc<[i16]> {
     let src_ch = usize::from(buf.channels.get());
     let dst_ch = usize::from(target_channels.get());
     let src_frames = buf.samples.len() / src_ch;
@@ -80,7 +91,7 @@ pub fn normalize_pcm(
             let frame_start = dst_idx * src_ch;
             let frame = &buf.samples[frame_start..frame_start + src_ch];
             for c in 0..dst_ch {
-                out.push(converted_channel_sample(frame, src_ch, dst_ch, c));
+                out.push(f32_to_i16(converted_channel_sample(frame, src_ch, dst_ch, c)));
             }
         } else {
             // Multiply before dividing in f64 to avoid cumulative phase drift on long tracks.
@@ -93,7 +104,7 @@ pub fn normalize_pcm(
             for c in 0..dst_ch {
                 let s0 = converted_channel_sample(f0, src_ch, dst_ch, c);
                 let s1 = converted_channel_sample(f1, src_ch, dst_ch, c);
-                out.push(s0 + (s1 - s0) * frac);
+                out.push(f32_to_i16(s0 + (s1 - s0) * frac));
             }
         }
     }
@@ -101,23 +112,23 @@ pub fn normalize_pcm(
 }
 
 #[inline]
-fn converted_channel_sample(frame: &[f32], src_ch: usize, dst_ch: usize, out_ch: usize) -> f32 {
+fn converted_channel_sample(frame: &[i16], src_ch: usize, dst_ch: usize, out_ch: usize) -> f32 {
     if src_ch == dst_ch {
-        return frame[out_ch];
+        return i16_to_f32(frame[out_ch]);
     }
     if src_ch == 1 {
-        return frame[0];
+        return i16_to_f32(frame[0]);
     }
     if dst_ch == 1 {
-        return frame.iter().copied().sum::<f32>() / src_ch as f32;
+        return frame.iter().copied().map(i16_to_f32).sum::<f32>() / src_ch as f32;
     }
     if src_ch < dst_ch {
-        return if out_ch < src_ch { frame[out_ch] } else { 0.0 };
+        return if out_ch < src_ch { i16_to_f32(frame[out_ch]) } else { 0.0 };
     }
     let mut sum = 0.0_f32;
     let mut count = 0usize;
     for idx in (out_ch..src_ch).step_by(dst_ch) {
-        sum += frame[idx];
+        sum += i16_to_f32(frame[idx]);
         count += 1;
     }
     if count > 0 { sum / count as f32 } else { 0.0 }
@@ -130,7 +141,7 @@ pub struct MixTrackControl {
     pub base_volume: f32,
     volume_bits: AtomicU32,
     pub offset_frames: isize,
-    pub samples: Arc<[f32]>,
+    pub samples: Arc<[i16]>,
 }
 
 impl MixTrackControl {
@@ -139,7 +150,7 @@ impl MixTrackControl {
         base_volume: f32,
         initial_volume: f32,
         offset_frames: isize,
-        samples: Arc<[f32]>,
+        samples: Arc<[i16]>,
     ) -> Self {
         let ctrl = Self {
             role,
@@ -246,7 +257,7 @@ impl Iterator for SyncedMixSource {
             if rel >= 0 && rel < track_frames {
                 let sample_idx = rel as usize * ch + self.channel_idx;
                 if let Some(&sample) = track.samples.get(sample_idx) {
-                    mixed += sample * track.volume();
+                    mixed += i16_to_f32(sample) * track.volume();
                 }
             }
         }
@@ -344,7 +355,7 @@ impl Decodable for PcmSfxAudio {
 /// Streaming decoder over a [`PcmSfxAudio`] buffer.
 #[derive(Clone, Debug)]
 pub struct PcmSfxSource {
-    samples: Arc<[f32]>,
+    samples: Arc<[i16]>,
     channels: ChannelCount,
     sample_rate: SampleRate,
     total_frames: usize,
@@ -362,7 +373,7 @@ impl Iterator for PcmSfxSource {
         }
         let ch = usize::from(self.channels.get());
         let idx = self.local_frame * ch + self.channel_idx;
-        let sample = self.samples.get(idx).copied()?;
+        let sample = i16_to_f32(self.samples.get(idx).copied()?);
         self.channel_idx += 1;
         if self.channel_idx >= ch {
             self.channel_idx = 0;
@@ -424,6 +435,12 @@ pub struct PcmSfxCache {
 }
 
 impl PcmSfxCache {
+    pub fn clear(&mut self, pcm_assets: &mut Assets<PcmSfxAudio>) {
+        for (_, handle) in self.cache.drain() {
+            pcm_assets.remove(&handle);
+        }
+    }
+
     pub fn get_or_insert(
         &mut self,
         handle: &Handle<AudioSource>,

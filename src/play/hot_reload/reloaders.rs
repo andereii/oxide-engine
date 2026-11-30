@@ -497,7 +497,8 @@ pub(super) fn reload_scripts_domain(
         }
     }
 
-    *res.script_host = ScriptHost::with_registry(res.mods.clone());
+    let prefs = res.script_host.preferences().clone();
+    *res.script_host = ScriptHost::with_registry_and_preferences(res.mods.clone(), prefs);
     res.state.set_hud_visible(true, true);
 
     let stage_script_source = res

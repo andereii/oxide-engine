@@ -261,6 +261,12 @@ impl DialogueRuntime {
     pub fn queue_cleanup(&mut self) {
         self.pending_cmds.push_back(DialogueRuntimeCmd::Cleanup);
     }
+
+    /// Immediately despawns active dialogue entities and releases conversation assets/handles.
+    pub fn cleanup_now(&mut self, commands: &mut Commands) {
+        self.pending_cmds.clear();
+        cleanup_dialogue_entities(commands, self);
+    }
 }
 
 fn to_base_anims(defs: &[DialogueAnimDef]) -> Vec<BaseAnimationData> {
@@ -354,6 +360,10 @@ fn cleanup_dialogue_entities(commands: &mut Commands, dlg: &mut DialogueRuntime)
     }
     dlg.active = false;
     dlg.phase = DialoguePhase::Inactive;
+    dlg.conversation_id.clear();
+    dlg.data = ConversationData::default();
+    dlg.entry_idx = 0;
+    dlg.line_idx = 0;
     dlg.current_speaker_id.clear();
     dlg.current_box_id.clear();
     dlg.current_box_data = None;
@@ -361,6 +371,8 @@ fn cleanup_dialogue_entities(commands: &mut Commands, dlg: &mut DialogueRuntime)
     dlg.full_line.clear();
     dlg.visible_chars = 0;
     dlg.music_paused_by_script = false;
+    dlg.click_sound = None;
+    dlg.click_advance_sound = None;
 }
 
 fn play_sfx_one_shot(
@@ -622,7 +634,7 @@ pub fn tick_dialogue_system(
     );
     let master_vol = sound_tray
         .as_deref()
-        .map_or(1.0_f32, |st| st.effective_volume());
+        .map_or(1.0_f32, |st| st.effective_volume_with_focus());
 
     // Process pending commands
     let cmds: Vec<DialogueRuntimeCmd> = dlg.pending_cmds.drain(..).collect();
@@ -730,6 +742,7 @@ pub fn tick_dialogue_system(
                                     ..default()
                                 },
                                 DialogueMusicAudio,
+                                crate::ui::soundtray::SelfManagedVolume,
                             ))
                             .id();
                         dlg.music_entity = Some(mus_ent);
@@ -819,12 +832,18 @@ pub fn tick_dialogue_system(
         if dlg.music_fade_dur_s > 0.0 && dlg.music_fade_timer_s < dlg.music_fade_dur_s {
             dlg.music_fade_timer_s = (dlg.music_fade_timer_s + dt).min(dlg.music_fade_dur_s);
             let frac = (dlg.music_fade_timer_s / dlg.music_fade_dur_s) as f32;
+            let desired = (frac * master_vol).max(0.0);
             for mut sink in &mut sinks {
-                sink.set_volume(Volume::Linear(frac * master_vol));
+                if (sink.volume().to_linear() - desired).abs() > 1e-4 {
+                    sink.set_volume(Volume::Linear(desired));
+                }
             }
         } else {
+            let desired = master_vol.max(0.0);
             for mut sink in &mut sinks {
-                sink.set_volume(Volume::Linear(master_vol));
+                if (sink.volume().to_linear() - desired).abs() > 1e-4 {
+                    sink.set_volume(Volume::Linear(desired));
+                }
             }
         }
     }
