@@ -1,0 +1,275 @@
+# RC release builds for Oxide Engine.
+#
+# Cuándo corre
+#   - push a `main`, y solo construye si la versión del paquete raíz en
+#     Cargo.toml es un prerelease `-rc` (p. ej. 0.2.0-rc.1, 0.2.0-rc1).
+#   - workflow_dispatch, que puede forzar el build aunque la versión no
+#     sea RC, y opcionalmente crear un GitHub pre-release.
+#
+# Por qué esta detección
+#   El repo versiona en Cargo.toml (hoy 0.1.0) y el único tag existente
+#   es un snapshot (`raw-2026-11-06`), no un semver. No hay convención
+#   de mensajes de commit tipo vX.Y.Z-rc.N. Cargo/semver es el gancho
+#   natural: subir la versión a X.Y.Z-rc.N en `raw` y mergear a `main`.
+#
+# Matriz
+#   Runners nativos (disponibles en repos privados desde ene 2026):
+#     linux-x86_64    -> ubuntu-latest
+#     linux-aarch64   -> ubuntu-24.04-arm
+#     windows-x86_64  -> windows-latest
+#     windows-aarch64 -> windows-11-arm
+#   La lógica de build copia el workflow existente `build.yml` de `raw`
+#   (toolchain 1.99.1, deps de sistema en Linux, --features audio),
+#   pero usa el perfil `--release` porque es un candidato a versión.
+#
+# Pre-release
+#   Job separado. En un push a main con versión RC se crea (o actualiza)
+#   un GitHub pre-release con tag `v<version>` y los 4 zips. En un
+#   disparo manual hay que marcar `create_prerelease`.
+
+name: RC release builds
+
+"on":
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Construir aunque Cargo.toml no tenga sufijo -rc"
+        required: false
+        default: false
+        type: boolean
+      create_prerelease:
+        description: "Crear o actualizar un GitHub pre-release con tag v<version>"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  detect:
+    name: Detect RC version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+      is_rc: ${{ steps.detect.outputs.is_rc }}
+      should_build: ${{ steps.detect.outputs.should_build }}
+      should_prerelease: ${{ steps.detect.outputs.should_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Cargo.toml version
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+          CREATE_PRERELEASE_INPUT: ${{ inputs.create_prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          output_path = Path(os.environ["GITHUB_OUTPUT"])
+
+          def write(**kwargs):
+              with output_path.open("a", encoding="utf-8") as fh:
+                  for key, value in kwargs.items():
+                      fh.write(f"{key}={value}\n")
+
+          cargo = Path("Cargo.toml")
+          if not cargo.is_file():
+              print("Cargo.toml no está en esta revisión; no hay nada que construir.", file=sys.stderr)
+              write(version="", is_rc="false", should_build="false", should_prerelease="false")
+              raise SystemExit(0)
+
+          text = cargo.read_text(encoding="utf-8")
+          package = re.search(r"(?ms)^\[package\]\s*(.*?)^\[", text + "\n[")
+          if not package:
+              raise SystemExit("No se encontró la sección [package] en Cargo.toml")
+          match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', package.group(1))
+          if not match:
+              raise SystemExit("No se encontró version en [package] de Cargo.toml")
+
+          version = match.group(1)
+          is_rc = bool(re.search(r"(?i)-rc(?:[.\-]\d|\d|$)", version))
+          event_name = os.environ.get("EVENT_NAME", "")
+          force_build = os.environ.get("FORCE_BUILD", "").lower() == "true"
+          create_prerelease_input = os.environ.get("CREATE_PRERELEASE_INPUT", "").lower() == "true"
+
+          should_build = is_rc or (event_name == "workflow_dispatch" and force_build)
+          if event_name == "workflow_dispatch":
+              should_prerelease = should_build and create_prerelease_input
+          else:
+              should_prerelease = should_build and is_rc
+
+          write(
+              version=version,
+              is_rc=str(is_rc).lower(),
+              should_build=str(should_build).lower(),
+              should_prerelease=str(should_prerelease).lower(),
+          )
+          print(
+              f"Versión: {version} (RC: {is_rc}, build: {should_build}, prerelease: {should_prerelease})"
+          )
+          PY
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: detect
+    if: needs.detect.outputs.should_build == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            family: linux
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            family: linux
+          - platform: windows-x86_64
+            os: windows-latest
+            family: windows
+          - platform: windows-aarch64
+            os: windows-11-arm
+            family: windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            src
+            crates
+            .cargo
+            .github
+
+      - name: Install Linux system dependencies
+        if: matrix.family == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libasound2-dev \
+            libudev-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev
+
+      - name: Install Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+          cache-on-failure: "true"
+
+      - name: Build oxide (release)
+        run: cargo build --release --features audio
+
+      - name: Stage binary artifact (Windows)
+        if: matrix.family == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/oxide.exe" "dist/oxide.exe"
+          if (Test-Path "target/release/oxide.pdb") {
+            Copy-Item "target/release/oxide.pdb" "dist/oxide.pdb"
+          }
+
+      - name: Stage binary artifact (Linux)
+        if: matrix.family == 'linux'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/oxide" "dist/oxide"
+          chmod +x "dist/oxide"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxide-${{ needs.detect.outputs.version }}-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  prerelease:
+    name: GitHub pre-release
+    needs: [detect, build]
+    if: needs.detect.outputs.should_prerelease == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: oxide-${{ needs.detect.outputs.version }}-*
+
+      - name: Package artifacts and publish pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          VERSION: ${{ needs.detect.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          mkdir -p dist-release
+          shopt -s nullglob
+          dirs=(artifacts/oxide-*)
+          if (( ${#dirs[@]} == 0 )); then
+            echo "No se encontraron artefactos para empaquetar." >&2
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
+            name="$(basename "$dir")"
+            (cd "$dir" && zip -r "$GITHUB_WORKSPACE/dist-release/${name}.zip" .)
+          done
+          files=(dist-release/*.zip)
+          notes="$(cat <<EOF
+          Release candidate ${VERSION} compilado desde \`${SHA}\` en \`main\`.
+
+          Binarios incluidos (perfil release, feature \`audio\`):
+          - oxide-${VERSION}-linux-x86_64
+          - oxide-${VERSION}-linux-aarch64
+          - oxide-${VERSION}-windows-x86_64
+          - oxide-${VERSION}-windows-aarch64
+          EOF
+          )"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "El pre-release ${TAG} ya existe; se actualizan los artefactos."
+            gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --prerelease --target "$SHA" --title "Oxide ${VERSION}" --notes "$notes"
+          else
+            gh release create "$TAG" "${files[@]}" \
+              --repo "$REPO" \
+              --prerelease \
+              --target "$SHA" \
+              --title "Oxide ${VERSION}" \
+              --notes "$notes"
+          fi
